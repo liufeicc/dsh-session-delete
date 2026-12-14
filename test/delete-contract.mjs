@@ -125,7 +125,13 @@ try {
   check('the binding key and namespace match', binding.serviceKey === SERVICE_KEY && binding.namespace === SERVICE_KEY);
   const markers = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(service), '@deepseek-ai/dsh-typert-protocol/remote-methods');
   const marker = markers === undefined ? undefined : markers.value;
-  check('the prototype carries a version 1 marker list', marker !== undefined && marker.version === 1 && marker.methods.length === 1);
+  /* 现在有两个方法：delete 与 reset（保留 session id 的清空）。 */
+  check('the prototype carries a version 1 marker list',
+    marker !== undefined && marker.version === 1 && marker.methods.length === 2,
+    marker === undefined ? 'no marker' : String(marker.methods.length));
+  check('the marker list names delete and reset',
+    marker !== undefined && marker.methods.map((m) => m.method).sort().join(',') === 'delete,reset',
+    marker === undefined ? 'no marker' : marker.methods.map((m) => m.method).join(','));
   check('the marker exports delete as a direct method', marker.methods[0].method === 'delete' && marker.methods[0].invocation.kind === 'direct');
   const implementation = Object.getPrototypeOf(service)[marker.methods[0].method];
   const source = Function.prototype.toString.call(implementation);
@@ -170,6 +176,149 @@ try {
 
   const again = await service.delete({ sessionId: storedId });
   check('a second deletion reports missing', again.deleted === false && again.reason === 'missing');
+
+  /* ── reset：清空内容，但保留同一个 session id ───────────────────── */
+  {
+    const resetId = 'session-33333333-3333-3333-3333-333333333333';
+    const resetDir = await seed(resetId);
+    const cacheDir = join(home, 'storages', 'session_projcache', 'sessions');
+    await mkdir(cacheDir, { recursive: true });
+    const cacheFile = join(cacheDir, resetId + '.json');
+    await writeFile(cacheFile, JSON.stringify({
+      version: 1,
+      record: { rows: { title: { ver: 1, seq: 1, val: '旧标题' } } },
+    }));
+
+    const createdCalls = [];
+    const renamedCalls = [];
+    const agentsStore = new Map([[resetId, {
+      id: resetId,
+      status: 'idle',
+      whenIdle: () => Promise.resolve(),
+    }]]);
+    const sessionsStore = new Map([[resetId, {
+      header: { cwd: '/tmp/proj', agentPreset: 'standard' },
+    }]]);
+    /* 持久化层的写句柄：不关掉它，重建时会报 "already exists"（线上的那次失败）。 */
+    const writerCalls = [];
+    const tracker = {
+      writers: new Map([[resetId, {
+        close: async () => {
+          writerCalls.push({ closedWhileLogPresent: await exists(resetDir) });
+        },
+      }]]),
+      pending: new Map(),
+    };
+    const resetCtx = createContext({
+      sessionPersistence: { root, tracker },
+      agents: { get: (id) => agentsStore.get(id), store: agentsStore },
+      sessions: { get: (id) => sessionsStore.get(id), store: sessionsStore },
+      workspaceRegistry: {
+        archiveSession: () => Promise.resolve(),
+        unarchiveSession: () => Promise.resolve(),
+      },
+      sessionController: {
+        create: (req) => {
+          createdCalls.push(req);
+          return Promise.resolve({ sessionId: req.sessionId });
+        },
+        rename: (req) => {
+          renamedCalls.push(req);
+          return Promise.resolve({ title: req.title, seq: 1 });
+        },
+      },
+    });
+    apply(resetCtx);
+    const resetService = resetCtx.provided.get(SERVICE_KEY);
+    const result = await resetService.reset({ sessionId: resetId });
+
+    check('reset reports success', result.reset === true, JSON.stringify(result));
+    check('reset removes the log directory', !(await exists(resetDir)));
+    check('reset removes the projection cache', !(await exists(cacheFile)));
+    check('reset drops the live agent entry', !agentsStore.has(resetId));
+    check('reset drops the live session entry', !sessionsStore.has(resetId));
+    check('reset recreates with the same id',
+      createdCalls.length === 1 && createdCalls[0].sessionId === resetId,
+      JSON.stringify(createdCalls));
+    check('reset recreates in the original cwd', createdCalls[0]?.cwd === '/tmp/proj', createdCalls[0]?.cwd);
+    check('reset restores the title',
+      renamedCalls.length === 1 && renamedCalls[0].title === '旧标题',
+      JSON.stringify(renamedCalls));
+    check('reset closes the persistence write handle', writerCalls.length === 1, String(writerCalls.length));
+    check('the write handle is closed before the log is removed',
+      writerCalls[0]?.closedWhileLogPresent === true,
+      JSON.stringify(writerCalls));
+  }
+
+  /* 重建失败时必须回滚：日志、缓存、内存条目都要放回去，不能把会话删没了。 */
+  {
+    const failedId = 'session-55555555-5555-5555-5555-555555555555';
+    const failedDir = await seed(failedId);
+    const cacheDir = join(home, 'storages', 'session_projcache', 'sessions');
+    await mkdir(cacheDir, { recursive: true });
+    const cacheFile = join(cacheDir, failedId + '.json');
+    await writeFile(cacheFile, JSON.stringify({ version: 1, record: { rows: {} } }));
+
+    const agentsStore = new Map([[failedId, { id: failedId, status: 'idle', whenIdle: () => Promise.resolve() }]]);
+    const sessionsStore = new Map([[failedId, { header: { cwd: '/tmp/proj' } }]]);
+    const failedCtx = createContext({
+      sessionPersistence: { root, tracker: { writers: new Map(), pending: new Map() } },
+      agents: { get: (id) => agentsStore.get(id), store: agentsStore },
+      sessions: { get: (id) => sessionsStore.get(id), store: sessionsStore },
+      workspaceRegistry: {
+        archiveSession: () => Promise.resolve(),
+        unarchiveSession: () => Promise.resolve(),
+      },
+      sessionController: {
+        create: () => Promise.reject(new Error('boom')),
+        rename: () => Promise.resolve({ title: '', seq: 1 }),
+      },
+    });
+    apply(failedCtx);
+    const failedService = failedCtx.provided.get(SERVICE_KEY);
+    const result = await failedService.reset({ sessionId: failedId });
+
+    check('a failed rebuild reports the reason',
+      result.reset === false && String(result.reason).includes('boom'),
+      JSON.stringify(result));
+    check('a failed rebuild restores the log directory', await exists(failedDir));
+    check('a failed rebuild restores the projection cache', await exists(cacheFile));
+    check('a failed rebuild restores the agent entry', agentsStore.has(failedId));
+    check('a failed rebuild restores the session entry', sessionsStore.has(failedId));
+  }
+
+  /* 冷会话（不在内存）：cwd 从持久化记录里查，照样能用同一个 id 重建。 */
+  {
+    const coldId = 'session-44444444-4444-4444-4444-444444444444';
+    await seed(coldId);
+    const createdCalls = [];
+    const coldCtx = createContext({
+      sessionPersistence: { root },
+      agents: { get: () => undefined, store: new Map() },
+      sessions: { get: () => undefined, store: new Map() },
+      workspaceRegistry: {
+        archiveSession: () => Promise.resolve(),
+        unarchiveSession: () => Promise.resolve(),
+      },
+      sessionQuery: {
+        listSessions: () => Promise.resolve([{ header: { id: coldId, cwd: '/tmp/cold', agentPreset: 'standard' } }]),
+      },
+      sessionController: {
+        create: (req) => {
+          createdCalls.push(req);
+          return Promise.resolve({ sessionId: req.sessionId });
+        },
+        rename: () => Promise.resolve({ title: '', seq: 1 }),
+      },
+    });
+    apply(coldCtx);
+    const coldService = coldCtx.provided.get(SERVICE_KEY);
+    const result = await coldService.reset({ sessionId: coldId });
+    check('a cold session resets via the persisted header', result.reset === true, JSON.stringify(result));
+    check('a cold session keeps its id and cwd',
+      createdCalls.length === 1 && createdCalls[0].sessionId === coldId && createdCalls[0].cwd === '/tmp/cold',
+      JSON.stringify(createdCalls));
+  }
 } finally {
   await rm(root, { recursive: true, force: true });
   await rm(home, { recursive: true, force: true });

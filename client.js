@@ -34,6 +34,8 @@ window.__ModuleLoader__.load({
     /** Slot keys this plugin contributes to. */
     const MENU_SLOT = 'sidebar.workspaces.session.menu.item';
     const OVERLAY_SLOT = 'shell.overlay';
+    /** 输入框工具行：BTW 按钮也注册在这里（order 40），重置排在它右边。 */
+    const INPUT_LEFT_SLOT = 'conversation.input.left';
     /** Remote namespace/service key of the Host operation. */
     const SERVICE_KEY = 'sessionDelete';
     /**
@@ -69,6 +71,13 @@ window.__ModuleLoader__.load({
       '.dshSessionDelete_button:disabled{opacity:.4;cursor:not-allowed}',
       '.dshSessionDelete_buttonDanger{color:var(--dsw-alias-state-error-primary)}',
       '.dshSessionDelete_buttonDanger:hover:not(:disabled){background:var(--dsw-alias-bg-layer-1)}',
+      /*
+       * 重置按钮：和 BTW 按钮同样大小、同样配色的无边框图标按钮，
+       * 放在输入框工具行里，鼠标悬停才点亮。
+       */
+      '.dshSessionDelete_resetBtn{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;transition:color .12s ease,background .12s ease}',
+      '.dshSessionDelete_resetBtn:hover:not(:disabled),.dshSessionDelete_resetBtn:focus-visible{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-1)}',
+      '.dshSessionDelete_resetBtn:disabled{opacity:.4;cursor:not-allowed}',
     ].join('');
 
     /** Class-name table for the injected stylesheet. */
@@ -88,6 +97,7 @@ window.__ModuleLoader__.load({
       footer: 'dshSessionDelete_footer',
       button: 'dshSessionDelete_button',
       buttonDanger: 'dshSessionDelete_buttonDanger',
+      resetBtn: 'dshSessionDelete_resetBtn',
     };
 
     const zh = {
@@ -106,6 +116,13 @@ window.__ModuleLoader__.load({
       'reason.running': '这个会话正在运行，需要先停止它。',
       'reason.invalid': '会话标识无效。',
       'reason.missing': '磁盘上已经找不到这个会话的记录。',
+      'reset.button': '重置会话',
+      'reset.title': '重置会话',
+      'reset.desc': '清空“{title}”的全部对话历史与记忆？',
+      'reset.untitled': '这个会话',
+      'reset.note': '会话本身保留、id 不变（分派图、会议记录、工作说明的引用不会失效）。此操作不可恢复。',
+      'reset.confirm': '重置',
+      'reset.failed': '重置失败',
     };
 
     const en = {
@@ -150,6 +167,24 @@ window.__ModuleLoader__.load({
         codec: {
           mode: 'strict',
           typeSymbol: PLUGIN_ID + '#DeleteSessionRequest',
+          create: () => ({ parse: (value) => value }),
+        },
+      }],
+      result: { mode: 'src-json' },
+    }, {
+      /* 重置会话：清空全部历史但保留同一个 session id。 */
+      id: PLUGIN_ID + '#sessionDelete/reset',
+      service: SERVICE_KEY,
+      namespace: SERVICE_KEY,
+      method: 'reset',
+      invocation: { kind: 'direct' },
+      parameters: [{
+        name: 'request',
+        wire: 'request',
+        source: 'json',
+        codec: {
+          mode: 'strict',
+          typeSymbol: PLUGIN_ID + '#ResetSessionRequest',
           create: () => ({ parse: (value) => value }),
         },
       }],
@@ -204,6 +239,123 @@ window.__ModuleLoader__.load({
         },
           h('span', { className: css.itemIcon }, TrashIcon()),
           h('span', { className: css.itemLabel }, t('menu.deleteSession'))));
+    }
+
+    /** 循环箭头：重置图标。 */
+    function ResetIcon() {
+      return h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        h('path', {
+          d: 'M13 8a5 5 0 1 1-1.5-3.54M13 3.2V5.6h-2.4',
+          stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round',
+        }));
+    }
+
+    /**
+     * 输入框工具行的「重置」按钮。
+     *
+     * 点一下只打开确认框（真正干活的是 `shell.overlay` 那一格），
+     * 因为它是一次清空历史、不可恢复的操作。
+     */
+    function ResetButton({ sessionId, openReset, t }) {
+      return h('button', {
+        type: 'button',
+        className: css.resetBtn,
+        title: t('reset.button'),
+        'aria-label': t('reset.button'),
+        onClick: () => openReset(sessionId),
+      }, ResetIcon());
+    }
+
+    /**
+     * 重置确认框。
+     *
+     * 走 `sessionDeleteUi` 同一套 overlay 机制，文案单独一套：重置不是删除会话，
+     * 会话 id 会保留（分派图/会议/工作说明都还指着它）。
+     */
+    function ResetConfirmDialog({ resetStore, resetSession, t }) {
+      const request = useSyncExternalStore(resetStore.subscribe, resetStore.getSnapshot);
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState(null);
+      const target = request === null ? null : request.sessionId;
+      const dialogRef = useRef(null);
+
+      useEffect(() => {
+        setBusy(false);
+        setError(null);
+      }, [target]);
+
+      const close = useCallback(() => {
+        if (!busy) resetStore.set(null);
+      }, [busy, resetStore]);
+
+      useEffect(() => {
+        if (target === null) return undefined;
+        const onKeyDown = (event) => {
+          if (event.key !== 'Escape') return;
+          event.stopPropagation();
+          close();
+        };
+        document.addEventListener('keydown', onKeyDown, true);
+        return () => document.removeEventListener('keydown', onKeyDown, true);
+      }, [target, close]);
+
+      useEffect(() => {
+        if (target === null) return;
+        const node = dialogRef.current;
+        if (node !== null && typeof node.focus === 'function') node.focus();
+      }, [target]);
+
+      if (request === null) return null;
+
+      const run = () => {
+        if (busy) return;
+        setBusy(true);
+        setError(null);
+        resetSession(request.sessionId).then(() => {
+          resetStore.set(null);
+          /*
+           * 重载整页。
+           *
+           * 会话在 Host 侧已经换成空的了，但正开着的对话视图还持有旧的内存快照
+           * （消息列表、事件流都是旧的）。重载页面让它按 session id 重新拉一次，
+           * 也是唯一不依赖内部私有接口的做法。
+           */
+          if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
+            window.location.reload();
+          }
+        }).catch((reason) => {
+          setBusy(false);
+          setError(reason instanceof Error ? reason.message : String(reason));
+        });
+      };
+
+      return h('div', { className: css.overlay },
+        h('div', { className: css.mask, onClick: close, 'aria-hidden': true }),
+        h('div', {
+          className: css.dialog,
+          role: 'alertdialog',
+          'aria-modal': true,
+          'aria-label': t('reset.title'),
+          tabIndex: -1,
+          ref: dialogRef,
+        },
+          h('h2', { className: css.title }, t('reset.title')),
+          h('p', { className: css.desc }, t('reset.desc', { title: request.displayTitle || t('reset.untitled') })),
+          h('p', { className: css.note }, t('reset.note')),
+          error === null ? null : h('p', { className: css.error }, error),
+          h('div', { className: css.footer },
+            h('button', {
+              type: 'button',
+              className: css.button,
+              disabled: busy,
+              onClick: close,
+            }, t('dialog.cancel')),
+            h('button', {
+              type: 'button',
+              className: css.button + ' ' + css.buttonDanger,
+              disabled: busy,
+              onClick: run,
+            }, t('reset.confirm')))));
     }
 
     /** The dialog's own copy of one refusal or failure. */
@@ -422,6 +574,31 @@ window.__ModuleLoader__.load({
         return result.value;
       };
 
+      /** 待确认的重置：`{ sessionId, displayTitle }`，按钮与确认框共用。 */
+      const resetStore = createSnapshotStore(null);
+
+      /** 打开重置确认框。 */
+      const openReset = (sessionId) => {
+        if (typeof sessionId !== 'string' || sessionId === '') return;
+        resetStore.set({ sessionId, displayTitle: '' });
+      };
+
+      /**
+       * 调 Host 的 reset 并去掉 Remote 的 `{ ok, value }` 外壳。
+       * @param sessionId - 要重置的会话。
+       * @returns Host 返回的结果。
+       */
+      const resetSession = async (sessionId) => {
+        const service = ctx.get('remote.' + SERVICE_KEY);
+        if (service === undefined) {
+          throw new Error(mountFailure === null ? t('dialog.notMounted') : t('dialog.notMounted') + ' — ' + mountFailure);
+        }
+        const result = await service.reset({ sessionId });
+        if (result.ok !== true) throw new Error(result.error === undefined ? t('reset.failed') : result.error.message);
+        if (result.value?.reset !== true) throw new Error(t('reset.failed') + (result.value?.reason === undefined ? '' : ': ' + String(result.value.reason)));
+        return result.value;
+      };
+
       ctx.slots.inject(MENU_SLOT, () => ctx.slots.register({
         name: MENU_SLOT,
         id: 'session-delete',
@@ -444,6 +621,23 @@ window.__ModuleLoader__.load({
           getSessions: () => ctx.get('sessions'),
         }),
       }, DeleteConfirmDialog));
+
+      /* 重置的确认框。和删除共用一套 overlay 样式，文案各说各的。 */
+      ctx.slots.inject(OVERLAY_SLOT, () => ctx.slots.register({
+        name: OVERLAY_SLOT,
+        id: 'session-delete.reset-confirm',
+        locale: NS,
+        inject: () => ({ resetStore, resetSession }),
+      }, ResetConfirmDialog));
+
+      /* 输入框工具行的「重置」按钮，排在 BTW（order 40）右边。 */
+      ctx.slots.inject(INPUT_LEFT_SLOT, () => ctx.slots.register({
+        name: INPUT_LEFT_SLOT,
+        id: 'reset',
+        order: 41,
+        locale: NS,
+        inject: () => ({ openReset }),
+      }, ResetButton));
     }
 
     return {

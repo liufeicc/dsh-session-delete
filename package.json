@@ -2,7 +2,7 @@
   "name": "@local/dsh-session-delete",
   "version": "1.0.0",
   "private": true,
-  "description": "Permanently delete a Session: a sidebar row, a confirmation dialog, and the Host operation that removes its log",
+  "description": "Delete or reset a Session: a sidebar row, a reset button beside the composer tools, confirmation dialogs, and the Host operations that remove its log or clear it while keeping its id",
   "type": "module",
   "icon": "./icon.svg",
   "exports": {

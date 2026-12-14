@@ -51,6 +51,29 @@ permanently removes one Session.
   logged rather than failing the deletion: the log is already gone at that point,
   so a callback error must not be reported as a failed delete.
 
+### Reset session (`sessionDelete/reset`)
+
+- Clears the Session's **entire conversation history and memory** while
+  **keeping the same session id**: dispatch graphs, meeting records and work
+  notes are indexed by that id, and a new id would orphan them all.
+- Order: capture cwd / agentPreset / title / pinned state → stop
+  activity and archive (so a live Agent cannot append into the removed log) →
+  **close the persistence write handle** (`sessionPersistence.tracker.writers`;
+  without it `registerCreated` throws `SessionAlreadyExistsError`) → move the
+  log directory to a backup location (not delete) → clear
+  `session_projcache` → **drop the entries from `agents.store` and
+  `sessions.store`** → `create` with the same id (the log is gone, so it takes
+  the `createAgent(sessionId)` branch) → delete the backup on success; on
+  failure restore the log, cache and entries → restore title, archival and pin
+  state.
+- Step 4 is required: without it `create({ sessionId })` sees the live Agent,
+  `reuseLive` returns undefined because the Session is not blank, and
+  `createMinted` mints a **new id**. This step touches the registry's `store`
+  field (a plain class field), so a DSH upgrade that renames it needs a
+  re-adapt.
+- After success the Client reloads the page so the conversation view refetches
+  the empty Session by id.
+
 ## Notes and limits
 
 - There is no Harness Session-deletion primitive: session persistence only

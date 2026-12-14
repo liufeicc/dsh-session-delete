@@ -32,9 +32,9 @@
  *
  * @module @local/dsh-session-delete
  */
-import { readdir, rm, stat } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 /** Loader row id, and the plugin's own stable name. */
 export const name = 'session-delete';
@@ -59,6 +59,7 @@ const REMOTE_MARKERS = Object.freeze({
   version: 1,
   methods: Object.freeze([
     Object.freeze({ method: 'delete', invocation: Object.freeze({ kind: 'direct' }) }),
+    Object.freeze({ method: 'reset', invocation: Object.freeze({ kind: 'direct' }) }),
   ]),
 });
 
@@ -239,6 +240,234 @@ class SessionDeleteService {
       }
     }
     return failures;
+  }
+
+  /**
+   * 重置一个会话：清空全部对话历史，**保留 session id**。
+   *
+   * 为什么必须保留 id：分派图、会议记录、工作说明都按 session id 索引，
+   * 换一个新 id 等于把它们全废掉。所以这里不能「删了重建一个新会话」，
+   * 而是把同一个 id 的会话内容清空。
+   *
+   * 步骤：
+   *   1. 记下 cwd / agentPreset / 标题；
+   *   2. 停掉活动并归档（防止活着的 Agent 往删掉的日志里追加）；
+   *   3. 删日志目录与投影缓存；
+   *   4. **从内存两张注册表移除条目** —— 关键一步：不删的话
+   *      `sessionController.create({ sessionId })` 会看到活着的 Agent，
+   *      `reuseLive` 因「会话不是空白」返回 undefined，转而 `createMinted`
+   *      生成一个**新 id**，id 就变了；
+   *   5. 用同一个 id 重建（日志没了 → 走 `createAgent(sessionId)` 分支）；
+   *   6. 恢复标题、取消归档。
+   *
+   * 第 4 步直接操作 `store`（普通类字段，不是私有），DSH 升级若改名需重新适配。
+   *
+   * @param request - `{ sessionId }`。
+   * @returns `{ reset: true, sessionId }` 或 `{ reset: false, reason }`。
+   */
+  async reset(request) {
+    const sessionId = request === null || typeof request !== 'object' ? undefined : request.sessionId;
+    if (typeof sessionId !== 'string' || sessionId === '') return { reset: false, reason: 'invalid' };
+
+    const ctx = this.ctx;
+    const agents = ctx.get('agents');
+    const sessions = ctx.get('sessions');
+    const registry = ctx.get('workspaceRegistry');
+    const controller = ctx.get('sessionController');
+    if (controller === undefined) return { reset: false, reason: 'no-session-controller' };
+
+    const agent = this.agentOf(sessionId);
+    const live = sessions === undefined || typeof sessions.get !== 'function' ? undefined : sessions.get(sessionId);
+
+    /* 1. 记下重建需要的信息。冷会话（不在内存）要从持久化记录里找 cwd。 */
+    let header = live === undefined ? undefined : live.header;
+    if (header === undefined && agent !== undefined) header = agent.session.header;
+    if (header === undefined) {
+      const query = ctx.get('sessionQuery');
+      if (query !== undefined && typeof query.listSessions === 'function') {
+        try {
+          const records = await query.listSessions();
+          const found = records.find((item) => item?.header?.id === sessionId);
+          if (found !== undefined) header = found.header;
+        } catch {
+          /* 查询失败就当作信息缺失，下面会报错 */
+        }
+      }
+    }
+    const cwd = header === undefined ? undefined : header.cwd;
+    if (typeof cwd !== 'string' || cwd === '') return { reset: false, reason: 'no-cwd' };
+    const agentPreset = header === undefined ? undefined : header.agentPreset;
+
+    const cached = join(this.dshHome(), 'storages', 'session_projcache', 'sessions', sessionId + '.json');
+    let title = '';
+    try {
+      const parsed = JSON.parse(await readFile(cached, 'utf8'));
+      title = typeof parsed?.record?.rows?.title?.val === 'string' ? parsed.record.rows.title.val : '';
+    } catch {
+      /* 没有缓存或读不出来就不恢复标题 */
+    }
+
+    /*
+     * 归档会把置顶一起摘掉（置顶与归档互斥）。重置不该改变置顶状态，
+     * 所以先记下来、最后再放回去。
+     */
+    const wasPinned = registry !== undefined
+      && Array.isArray(registry.pinnedSessionIds)
+      && registry.pinnedSessionIds.includes(sessionId);
+
+    /* 2. 停活动并归档：不让活着的 Agent 把日志重新写出来。 */
+    if (agent !== undefined && registry !== undefined) {
+      try {
+        await registry.archiveSession(sessionId, { stopActivity: true });
+      } catch {
+        /* 归档失败仍继续：下面 whenIdle 会等它停下来 */
+      }
+    }
+    if (agent !== undefined) {
+      await settled(typeof agent.whenIdle === 'function' ? agent.whenIdle() : undefined, IDLE_TIMEOUT_MS);
+    }
+
+    /*
+     * 2b. 关掉持久化层的写句柄。
+     *
+     * 只删注册表条目不会释放进程内那个写句柄：它还占着
+     * `sessionPersistence.tracker.writers` 里的 id。不关的话重建时
+     * `registerCreated` 会抛 `SessionAlreadyExistsError`（就是 "already exists"
+     * 那次失败的原因）。先关再删日志，因为 `close()` 会把缓冲的事件写回去。
+     */
+    const persistence = ctx.get('sessionPersistence');
+    const tracker = persistence === undefined ? undefined : persistence.tracker;
+    if (tracker !== undefined && tracker.writers instanceof Map) {
+      const writer = tracker.writers.get(sessionId);
+      try {
+        if (writer !== undefined && writer !== null && typeof writer.close === 'function') {
+          await writer.close();
+        } else if (writer === null && typeof tracker.releaseClaim === 'function') {
+          tracker.releaseClaim(sessionId);
+        }
+      } catch {
+        /* 关不掉仍继续：重建会给出具体原因 */
+      }
+    }
+
+    /*
+     * 3. 把日志目录**挪走**而不是直接删。
+     *
+     * 重建有可能失败（比如 preset 不可用），直接删会把用户的会话弄丢 ——
+     * 挪到备份位置后失败还能放回去，成功了再删备份。
+     */
+    const directory = await this.findSessionDir(sessionId);
+    let backup;
+    if (directory !== undefined) {
+      try {
+        backup = join(this.dshHome(), 'storages', 'session-reset-backups', sessionId + '-' + String(Date.now()));
+        await mkdir(dirname(backup), { recursive: true });
+        await rename(directory, backup);
+      } catch {
+        backup = undefined;
+        try {
+          await rm(directory, { recursive: true, force: true });
+        } catch {
+          /* 删不掉也无计可施：下面 create 会因日志还在而失败，返回原因 */
+        }
+      }
+    }
+    let cacheText;
+    try {
+      cacheText = await readFile(cached, 'utf8');
+    } catch {
+      /* 没有缓存 */
+    }
+    try {
+      await rm(cached, { force: true });
+    } catch {
+      /* 缓存删不掉不影响重建 */
+    }
+
+    /*
+     * 4. 从内存注册表移除条目。
+     *
+     * 这是全局唯一能「让同一个 id 重新长出来」的办法：不删的话
+     * `claim` 看到活着的 Agent，`reuseLive` 因为会话不是空白而返回 undefined，
+     * 接着 `createMinted` 会生成一个新 id。
+     */
+    const agentEntry = agents !== undefined && agents.store instanceof Map ? agents.store.get(sessionId) : undefined;
+    const sessionEntry = sessions !== undefined && sessions.store instanceof Map ? sessions.store.get(sessionId) : undefined;
+    if (agents !== undefined && agents.store instanceof Map) agents.store.delete(sessionId);
+    if (sessions !== undefined && sessions.store instanceof Map) sessions.store.delete(sessionId);
+
+    /* 5. 用同一个 id 重建。日志已经没了，create 会走 createAgent(same id) 分支。 */
+    let created;
+    try {
+      created = await controller.create({
+        sessionId,
+        cwd,
+        ...agentPreset === undefined ? {} : { agentPreset },
+      });
+    } catch (error) {
+      /*
+       * 回滚：把内存条目、日志目录和投影缓存放回去。
+       *
+       * 只有「重置失败且什么都没丢」才谈得上可以重试；否则一次失败就把
+       * 会话的日志删没了，用户能看到的只剩一个打不开的条目。
+       */
+      if (agents !== undefined && agents.store instanceof Map && agentEntry !== undefined) agents.store.set(sessionId, agentEntry);
+      if (sessions !== undefined && sessions.store instanceof Map && sessionEntry !== undefined) sessions.store.set(sessionId, sessionEntry);
+      if (backup !== undefined && directory !== undefined) {
+        try {
+          await rename(backup, directory);
+        } catch {
+          /* 放不回去就留着备份目录，不覆盖 */
+        }
+      }
+      if (cacheText !== undefined) {
+        try {
+          await mkdir(dirname(cached), { recursive: true });
+          await writeFile(cached, cacheText);
+        } catch {
+          /* 缓存放不回去不影响日志本身 */
+        }
+      }
+      return { reset: false, reason: 'create-failed: ' + messageOf(error) };
+    }
+
+    /* 重建成功：可以把备份删掉了。 */
+    if (backup !== undefined) {
+      try {
+        await rm(backup, { recursive: true, force: true });
+      } catch {
+        /* 备份删不掉只占空间，不影响会话 */
+      }
+    }
+
+    /* 6. 恢复标题、取消归档。 */
+    if (title !== '') {
+      try {
+        await controller.rename({ sessionId, title });
+      } catch {
+        /* 标题恢复失败不算重置失败 */
+      }
+    }
+    /*
+     * 重置后一律取消归档：重置的目的就是「让这个会话重新可用」，
+     * 留在归档里既看不见、也会被 `agent/pre-step` 门禁挡住不能发言。
+     */
+    if (registry !== undefined) {
+      try {
+        await registry.unarchiveSession(sessionId);
+      } catch {
+        /* 取消归档失败也不影响会话本身 */
+      }
+    }
+    if (wasPinned && registry !== undefined) {
+      try {
+        await registry.pinSession(sessionId);
+      } catch {
+        /* 置顶恢复失败不影响重置结果 */
+      }
+    }
+
+    return { reset: true, sessionId, created: created?.sessionId === sessionId };
   }
 
   /**

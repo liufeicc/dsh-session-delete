@@ -18,6 +18,10 @@
   把钉着这个会话的窗格一起松手。
 - 一个 Host 操作，通过 Typert Gateway 以 Remote 端点 `sessionDelete/delete`
   暴露给浏览器。
+- 输入框工具行（`conversation.input.left`，order 41，排在 BTW 按钮右边）上的
+  **重置**按钮，加一个询问确认的 `shell.overlay` 对话框；确认后调用 Remote 端点
+  `sessionDelete/reset`：清空这个会话的**全部对话历史与记忆**，但**保留同一个
+  session id**（分派图、会议记录、工作说明都按 id 索引，换 id 会把它们全废掉）。
 
 ## 行为
 
@@ -43,6 +47,24 @@
 - 通过 `sessionDeleteUi` 进来的调用方，是在客户端会话列表**已经**被告知这次移除之后
   才收到通知的；回调抛错只记日志，不算这次删除失败 —— 那时日志已经删掉了，把回调的
   错误报成「删除失败」是误报。
+
+### 重置会话（`sessionDelete/reset`）
+
+- 清空该会话的**全部对话历史与内存记忆**，但**保留同一个 session id**：
+  分派图、会议记录、工作说明都按 id 索引，换个新 id 会把它们全废掉。
+- 顺序：记下 cwd / agentPreset / 标题 / 置顶状态 → 停活动并归档
+  （防止活着的 Agent 往被删的日志里追加）→ **关闭持久化层的写句柄**
+  （`sessionPersistence.tracker.writers`；不关的话重建时
+  `registerCreated` 会抛 `SessionAlreadyExistsError`）→ 把日志目录挪到
+  备份位置（不是直接删）→ 清 `session_projcache` → **从 `agents.store`
+  与 `sessions.store` 移除条目** → 用同一个 id `create`（日志已不在，走
+  `createAgent(sessionId)` 分支）→ 成功才删备份；失败则把日志、缓存、
+  内存条目原样放回 → 恢复标题与置顶状态，并取消归档（重置的目的就是让会话重新可用）。
+- 第 4 步是必须的：不删内存条目的话 `create({ sessionId })` 会看到活着的
+  Agent，`reuseLive` 因「会话不是空白」返回 undefined，转而 `createMinted`
+  生成**新 id**。这一步直接操作注册表的 `store` 字段（普通类字段），
+  DSH 升级若改名需重新适配。
+- 成功后客户端重载页面，让对话视图按 id 重新拉取空会话。
 
 ## 说明与限制
 
