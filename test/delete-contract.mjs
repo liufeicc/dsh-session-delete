@@ -191,14 +191,25 @@ try {
 
     const createdCalls = [];
     const renamedCalls = [];
-    const agentsStore = new Map([[resetId, {
+    const appended = [];
+    let sawClearedStores;
+    const oldAgent = {
       id: resetId,
       status: 'idle',
       whenIdle: () => Promise.resolve(),
-    }]]);
-    const sessionsStore = new Map([[resetId, {
+    };
+    const oldSession = {
       header: { cwd: '/tmp/proj', agentPreset: 'standard' },
-    }]]);
+    };
+    const newSession = {
+      header: { cwd: '/tmp/proj', agentPreset: 'standard' },
+      append: (type, data) => {
+        appended.push({ type, data });
+        return { type, data };
+      },
+    };
+    const agentsStore = new Map([[resetId, oldAgent]]);
+    const sessionsStore = new Map([[resetId, oldSession]]);
     /* 持久化层的写句柄：不关掉它，重建时会报 "already exists"（线上的那次失败）。 */
     const writerCalls = [];
     const tracker = {
@@ -220,6 +231,16 @@ try {
       sessionController: {
         create: (req) => {
           createdCalls.push(req);
+          /*
+           * 模拟真实 Host：create 会把新的 Session / Agent 注册回两张表。
+           * 同时记下创建瞬间旧条目是否已经清掉，验证恢复同 id 的前置条件。
+           */
+          sawClearedStores = {
+            agent: agentsStore.has(req.sessionId),
+            session: sessionsStore.has(req.sessionId),
+          };
+          sessionsStore.set(req.sessionId, newSession);
+          agentsStore.set(req.sessionId, { id: req.sessionId, status: 'idle', session: newSession });
           return Promise.resolve({ sessionId: req.sessionId });
         },
         rename: (req) => {
@@ -235,8 +256,13 @@ try {
     check('reset reports success', result.reset === true, JSON.stringify(result));
     check('reset removes the log directory', !(await exists(resetDir)));
     check('reset removes the projection cache', !(await exists(cacheFile)));
-    check('reset drops the live agent entry', !agentsStore.has(resetId));
-    check('reset drops the live session entry', !sessionsStore.has(resetId));
+    check('reset clears the old live agent before create',
+      sawClearedStores?.agent === false, JSON.stringify(sawClearedStores));
+    check('reset clears the old live session before create',
+      sawClearedStores?.session === false, JSON.stringify(sawClearedStores));
+    check('reset registers a new live session under the same id',
+      sessionsStore.get(resetId) === newSession && agentsStore.get(resetId)?.session === newSession,
+      JSON.stringify([...sessionsStore.keys()]));
     check('reset recreates with the same id',
       createdCalls.length === 1 && createdCalls[0].sessionId === resetId,
       JSON.stringify(createdCalls));
@@ -244,6 +270,19 @@ try {
     check('reset restores the title',
       renamedCalls.length === 1 && renamedCalls[0].title === '旧标题',
       JSON.stringify(renamedCalls));
+    check('reset marks the recreated session nonblank with an empty completed turn',
+      appended.length === 2
+        && appended[0].type === 'turn/start'
+        && appended[0].data?.turn === 1
+        && appended[1].type === 'turn/end'
+        && appended[1].data?.turn === 1
+        && appended[1].data?.reason?.kind === 'completed',
+      JSON.stringify(appended));
+    check('reset adds no model-visible message while making the session visible',
+      !appended.some((event) => event.type === 'user/message' || event.type === 'assistant/message'),
+      JSON.stringify(appended));
+    check('reset reports that the session is visible',
+      result.visible === true, JSON.stringify(result));
     check('reset closes the persistence write handle', writerCalls.length === 1, String(writerCalls.length));
     check('the write handle is closed before the log is removed',
       writerCalls[0]?.closedWhileLogPresent === true,

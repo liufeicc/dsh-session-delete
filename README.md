@@ -71,6 +71,15 @@ permanently removes one Session.
   `createMinted` mints a **new id**. This step touches the registry's `store`
   field (a plain class field), so a DSH upgrade that renames it needs a
   re-adapt.
+- After recreation the operation appends an empty completed turn
+  (`turn/start` + `turn/end`) so `sessionListMetadata.blank` becomes `false`.
+  The platform sidebar shows only the current blank Session, and
+  split-workspaces keeps only the newest ordinary blank Session per workspace;
+  without this marker, resetting several Sessions in a row makes the earlier
+  ones disappear under the blank-Session rules even though their logs still
+  exist. The marker carries no user/assistant message and adds no model
+  context; the session id, title, workspace membership and dispatch bindings
+  stay unchanged. Later real conversation continues from the next turn number.
 - After success the Client reloads the page so the conversation view refetches
   the empty Session by id.
 

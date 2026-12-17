@@ -108,6 +108,37 @@ function settled(work, ms) {
   });
 }
 
+/**
+ * 给刚刚重建的空 Session 补一个空回合，保留它在所有会话列表里的可见性。
+ *
+ * DSH 用 `sessionListMetadata.blank` 表示“还没开始过任何回合”。重置后的
+ * 会话没有消息，自然会被标成 blank；平台侧边栏会隐藏非当前空白会话，
+ * split-workspaces 也会把普通空白会话压成每条工作区只留最近一条。结果是
+ * 连续重置多个会话时，前面的会话看起来“消失”了，实际日志还在。
+ *
+ * 只补 `turn/start` + `turn/end` 两条生命周期事件，不写 user/assistant
+ * 消息，不给模型增加任何上下文；标题、session id、工作区归属和分派绑定
+ * 都保持原样。这样 blank 变为 false，会话就作为普通已有会话继续显示。
+ *
+ * @param sessions - Host 的 sessions 服务；重建后的 Session 从这里取。
+ * @param agents - Host 的 agents 服务；sessions 取不到时的后备入口。
+ * @param sessionId - 已重建完成的 Session id。
+ * @returns 是否成功补上标记；补不上时不影响重置本身。
+ */
+function markResetSessionVisible(sessions, agents, sessionId) {
+  const target = (sessions !== undefined && typeof sessions.get === 'function' ? sessions.get(sessionId) : undefined)
+    ?? (agents !== undefined && typeof agents.get === 'function' ? agents.get(sessionId)?.session : undefined);
+  if (target === undefined || target === null || typeof target.append !== 'function') return false;
+  try {
+    /* 空回合只要边界合法即可；后续真实对话会从这个回合之后继续编号。 */
+    target.append('turn/start', { turn: 1 });
+    target.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** One Session's permanent removal, callable by this plugin's Client half. */
 class SessionDeleteService {
   /** @param ctx - the plugin's Host Context (service lookups, DSH home). */
@@ -258,12 +289,13 @@ class SessionDeleteService {
    *      `reuseLive` 因「会话不是空白」返回 undefined，转而 `createMinted`
    *      生成一个**新 id**，id 就变了；
    *   5. 用同一个 id 重建（日志没了 → 走 `createAgent(sessionId)` 分支）；
-   *   6. 恢复标题、取消归档。
+   *   6. 恢复标题，补一个空回合让会话保持非空白，再取消归档。
    *
    * 第 4 步直接操作 `store`（普通类字段，不是私有），DSH 升级若改名需重新适配。
    *
    * @param request - `{ sessionId }`。
-   * @returns `{ reset: true, sessionId }` 或 `{ reset: false, reason }`。
+   * @returns `{ reset: true, sessionId, created, visible }` 或 `{ reset: false, reason }`；
+   *   `visible` 标记是否成功补上“已开始过回合”的状态，避免重置后的会话被空白规则隐藏。
    */
   async reset(request) {
     const sessionId = request === null || typeof request !== 'object' ? undefined : request.sessionId;
@@ -449,6 +481,17 @@ class SessionDeleteService {
       }
     }
     /*
+     * 6b. 空回合标记。
+     *
+     * 必须放在取消归档之前：新 Session 此时还受归档门禁保护，不会在标记
+     * 之前就有排队的 wake 开始真实回合。补上后它的 `blank` 变为 false，
+     * 取消归档回到工作区时会作为普通已有会话显示，而不是被空白过滤规则藏掉。
+     */
+    const visible = markResetSessionVisible(sessions, agents, sessionId);
+    if (!visible) {
+      this.ctx.logger?.warn?.('session-delete: 重置后的会话未能标记为非空白，界面可能仍会隐藏它');
+    }
+    /*
      * 重置后一律取消归档：重置的目的就是「让这个会话重新可用」，
      * 留在归档里既看不见、也会被 `agent/pre-step` 门禁挡住不能发言。
      */
@@ -467,7 +510,7 @@ class SessionDeleteService {
       }
     }
 
-    return { reset: true, sessionId, created: created?.sessionId === sessionId };
+    return { reset: true, sessionId, created: created?.sessionId === sessionId, visible };
   }
 
   /**

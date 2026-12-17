@@ -120,7 +120,7 @@ window.__ModuleLoader__.load({
       'reset.title': '重置会话',
       'reset.desc': '清空“{title}”的全部对话历史与记忆？',
       'reset.untitled': '这个会话',
-      'reset.note': '会话本身保留、id 不变（分派图、会议记录、工作说明的引用不会失效）。此操作不可恢复。',
+      'reset.note': '会话本身保留在列表中、id 不变（分派图、会议记录、工作说明的引用不会失效）。此操作不可恢复。',
       'reset.confirm': '重置',
       'reset.failed': '重置失败',
     };
@@ -141,6 +141,13 @@ window.__ModuleLoader__.load({
       'reason.running': 'This session is running, so its work has to be stopped first.',
       'reason.invalid': 'The session identity is invalid.',
       'reason.missing': 'No durable record of this session is left on disk.',
+      'reset.button': 'Reset session',
+      'reset.title': 'Reset session',
+      'reset.desc': 'Clear all conversation history and memory of “{title}”?',
+      'reset.untitled': 'this session',
+      'reset.note': 'The session stays in the list and keeps its id, so dispatch graphs, meeting records and work notes keep working. This cannot be undone.',
+      'reset.confirm': 'Reset',
+      'reset.failed': 'Reset failed',
     };
 
     /**

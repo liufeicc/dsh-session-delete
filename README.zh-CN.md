@@ -64,6 +64,12 @@
   Agent，`reuseLive` 因「会话不是空白」返回 undefined，转而 `createMinted`
   生成**新 id**。这一步直接操作注册表的 `store` 字段（普通类字段），
   DSH 升级若改名需重新适配。
+- 重建后补两条空的回合边界事件 `turn/start` + `turn/end`，让
+  `sessionListMetadata.blank` 变成 `false`。平台的侧边栏只显示当前空白会话，
+  split-workspaces 又只保留每个工作区最新的一条普通空白会话，所以不补的话
+  连续重置多个会话后，前面的会话会被“空白会话”规则隐藏，看起来像消失。
+  这两条事件不带 user/assistant 消息，不给模型增加上下文；session id、标题、
+  工作区归属和分派绑定都不变。后续真实对话会从下一个回合继续编号。
 - 成功后客户端重载页面，让对话视图按 id 重新拉取空会话。
 
 ## 说明与限制
