@@ -80,6 +80,15 @@ permanently removes one Session.
   exist. The marker carries no user/assistant message and adds no model
   context; the session id, title, workspace membership and dispatch bindings
   stay unchanged. Later real conversation continues from the next turn number.
+  Note: `create` leaves the live Agent loop's in-memory `phase.lastTurn` at 0,
+  and appending to the log does not update it. Without syncing
+  `phase.lastTurn` to 1, the user's first real message writes a second
+  `turn 1`; reloading then fails with
+  `SessionFormatError: turn/start does not open the expected turn`. The marker
+  is therefore written only when the Agent is in its initial idle state
+  (`phase.lastTurn === 0`), and the counter is synced afterwards; otherwise no
+  turn is appended and the operation reports `visible: false` (the UI may stay
+  hidden, but the log is not corrupted).
 - After success the Client reloads the page so the conversation view refetches
   the empty Session by id.
 

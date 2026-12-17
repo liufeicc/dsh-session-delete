@@ -70,6 +70,12 @@
   连续重置多个会话后，前面的会话会被“空白会话”规则隐藏，看起来像消失。
   这两条事件不带 user/assistant 消息，不给模型增加上下文；session id、标题、
   工作区归属和分派绑定都不变。后续真实对话会从下一个回合继续编号。
+  注意：`create` 之后 live Agent loop 的内存 `phase.lastTurn` 还是 0，而直接
+  append 日志不会更新它；若不把 `phase.lastTurn` 同步为 1，用户的第一条真实
+  消息会再写一个 `turn 1`，日志出现重复编号，之后加载历史会报
+  `turn/start does not open the expected turn`。所以这里只在 Agent 处于初始
+  idle（`phase.lastTurn === 0`）时补空回合并同步计数器，否则不补、返回
+  `visible: false`（界面可能仍隐藏，但不会破坏日志）。
 - 成功后客户端重载页面，让对话视图按 id 重新拉取空会话。
 
 ## 说明与限制

@@ -240,7 +240,13 @@ try {
             session: sessionsStore.has(req.sessionId),
           };
           sessionsStore.set(req.sessionId, newSession);
-          agentsStore.set(req.sessionId, { id: req.sessionId, status: 'idle', session: newSession });
+          agentsStore.set(req.sessionId, {
+            id: req.sessionId,
+            status: 'idle',
+            session: newSession,
+            /* 真实 AgentLoop 构造时从空日志投影读到 lastTurn=0。 */
+            phase: { kind: 'idle', lastTurn: 0 },
+          });
           return Promise.resolve({ sessionId: req.sessionId });
         },
         rename: (req) => {
@@ -283,10 +289,62 @@ try {
       JSON.stringify(appended));
     check('reset reports that the session is visible',
       result.visible === true, JSON.stringify(result));
+    check('reset syncs the live agent turn counter so the next real turn is 2',
+      agentsStore.get(resetId)?.phase?.lastTurn === 1,
+      JSON.stringify(agentsStore.get(resetId)?.phase));
     check('reset closes the persistence write handle', writerCalls.length === 1, String(writerCalls.length));
     check('the write handle is closed before the log is removed',
       writerCalls[0]?.closedWhileLogPresent === true,
       JSON.stringify(writerCalls));
+  }
+
+  /*
+   * 活 Agent 不在初始 idle 状态时（比如已被并发唤醒），不补空回合：
+   * 否则会往一个已有回合的日志里再塞一个 turn 1，重新制造重复编号。
+   */
+  {
+    const busyId = 'session-44444444-4444-4444-4444-444444444444';
+    await seed(busyId);
+    const appended = [];
+    const busySession = {
+      header: { cwd: '/tmp/proj', agentPreset: 'standard' },
+      append: (type, data) => {
+        appended.push({ type, data });
+        return { type, data };
+      },
+    };
+    const busyAgent = {
+      id: busyId,
+      status: 'running',
+      whenIdle: () => Promise.resolve(),
+      phase: { kind: 'running', turn: 1, step: 0 },
+      session: busySession,
+    };
+    const busyAgents = new Map([[busyId, busyAgent]]);
+    const busySessions = new Map([[busyId, busySession]]);
+    const busyCtx = createContext({
+      sessionPersistence: { root, tracker: { writers: new Map(), pending: new Map() } },
+      agents: { get: (id) => busyAgents.get(id), store: busyAgents },
+      sessions: { get: (id) => busySessions.get(id), store: busySessions },
+      workspaceRegistry: {
+        archiveSession: () => Promise.resolve(),
+        unarchiveSession: () => Promise.resolve(),
+      },
+      sessionController: {
+        create: (req) => {
+          busySessions.set(req.sessionId, busySession);
+          busyAgents.set(req.sessionId, busyAgent);
+          return Promise.resolve({ sessionId: req.sessionId });
+        },
+        rename: () => Promise.resolve({ title: '', seq: 1 }),
+      },
+    });
+    apply(busyCtx);
+    const busyService = busyCtx.provided.get(SERVICE_KEY);
+    const busyResult = await busyService.reset({ sessionId: busyId });
+    check('reset leaves the log alone when the live agent is not in its initial idle state',
+      appended.length === 0 && busyResult.visible === false,
+      JSON.stringify({ appended, busyResult }));
   }
 
   /* 重建失败时必须回滚：日志、缓存、内存条目都要放回去，不能把会话删没了。 */

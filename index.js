@@ -120,19 +120,38 @@ function settled(work, ms) {
  * 消息，不给模型增加任何上下文；标题、session id、工作区归属和分派绑定
  * 都保持原样。这样 blank 变为 false，会话就作为普通已有会话继续显示。
  *
+ * 关键约束：`controller.create` 已经创建了该会话的 live Agent loop，它的
+ * 内存 `phase.lastTurn` 还是 0。直接向日志 append `turn/start` 不会更新这个
+ * 内存计数器；用户随后发的第一条消息会被 loop 写成第二个 `turn 1`，日志
+ * 出现重复 turn 编号，之后加载历史时被 `SessionFormatError:
+ * turn/start does not open the expected turn` 拒绝。因此这里只在 Agent 处于
+ * 初始 idle 状态（`phase.lastTurn === 0`）时补空回合，并在两条事件写入
+ * 成功后把 `phase.lastTurn` 同步为 1；拿不到活 Agent 时无需同步（下次恢复
+ * 时 loop 会从日志投影读出 turn 1）。若 Agent 已在运行或已有回合，则不写
+ * 空回合，避免破坏正在进行的会话。
+ *
  * @param sessions - Host 的 sessions 服务；重建后的 Session 从这里取。
- * @param agents - Host 的 agents 服务；sessions 取不到时的后备入口。
+ * @param agents - Host 的 agents 服务；同时用于取 live Agent 的 phase。
  * @param sessionId - 已重建完成的 Session id。
  * @returns 是否成功补上标记；补不上时不影响重置本身。
  */
 function markResetSessionVisible(sessions, agents, sessionId) {
+  const agent = agents !== undefined && typeof agents.get === 'function' ? agents.get(sessionId) : undefined;
   const target = (sessions !== undefined && typeof sessions.get === 'function' ? sessions.get(sessionId) : undefined)
-    ?? (agents !== undefined && typeof agents.get === 'function' ? agents.get(sessionId)?.session : undefined);
+    ?? agent?.session;
   if (target === undefined || target === null || typeof target.append !== 'function') return false;
+  /* live Agent loop 存在时，必须能在补完事件后同步它的内存轮次计数器。 */
+  let phase;
+  if (agent !== undefined && agent !== null) {
+    phase = agent.phase;
+    if (phase === undefined || phase === null || typeof phase !== 'object') return false;
+    if (phase.kind !== 'idle' || phase.lastTurn !== 0) return false;
+  }
   try {
-    /* 空回合只要边界合法即可；后续真实对话会从这个回合之后继续编号。 */
     target.append('turn/start', { turn: 1 });
     target.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    /* 让同一个 live Agent loop 的下一次真实回合从 turn 2 开始。 */
+    if (phase !== undefined) phase.lastTurn = 1;
     return true;
   } catch {
     return false;
