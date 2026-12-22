@@ -3,7 +3,7 @@
 # dsh-session-delete
 
 本地 DSH 组合包：在侧边栏会话菜单中加入一行 **Delete session（删除会话）**，
-用于永久删除一个会话。
+用于永久删除一个会话；并在输入框工具行提供 **重置会话** 与 **删除本轮对话** 两个按钮。
 
 ## 新增内容
 
@@ -22,6 +22,11 @@
   **重置**按钮，加一个询问确认的 `shell.overlay` 对话框；确认后调用 Remote 端点
   `sessionDelete/reset`：清空这个会话的**全部对话历史与记忆**，但**保留同一个
   session id**（分派图、会议记录、工作说明都按 id 索引，换 id 会把它们全废掉）。
+- 输入框工具行（`conversation.input.left`，order 42，排在重置按钮右边）上的
+  **删除本轮对话** 按钮，加一个共用确认框；确认后调用 Remote 端点
+  `sessionDelete/deleteTurn`：删除当前轮次卡片选中的那一轮问答（没选中卡片时
+  删除最新一轮），同时从对话历史与模型记忆里移除。客户端从
+  `window.__dshTurnRailBridge` 读取平铺窗格选中的轮次；桥不存在时退化为最新一轮。
 
 ## 行为
 
@@ -78,6 +83,32 @@
   `visible: false`（界面可能仍隐藏，但不会破坏日志）。
 - 成功后客户端重载页面，让对话视图按 id 重新拉取空会话。
 
+### 删除本轮对话（`sessionDelete/deleteTurn`）
+
+- **目标回合**：客户端把轮次卡片选中的 `turn` 传给 Host；主对话或没有选中时
+  省略 `turn`，Host 取最后一个 `turn/start`。运行中的会话默认拒绝，确认框会提供
+  「停止并删除」，此时 Host 先停活动并归档守卫，再继续。
+- **安全替换流程**：`controller.inspect` 读取完整事件表 → 纯函数
+  `turn-rewrite.js` 计算新事件表 → 关闭持久化写句柄 → 旧日志挪到
+  `storages/session-turn-backups` → 清 `session_projcache` → 从 `agents.store`
+  与 `sessions.store` 移除旧条目 → 用同一个 session id 写入新日志（保留 header、
+  seeded 继承切分与标题）→ `controller.resolveAgent` 按正常恢复流程重新载入 →
+  成功才删备份。任一步失败都会把旧日志、缓存、内存条目、归档/置顶状态放回。
+- **保留什么**：目标回合内的对话内容事件（用户/助手/系统/开发者消息、工具调用、
+  步骤与回合边界、请求头、压缩、命令、交付、反馈、钩子等）全部删除；会话状态类
+  事件（目标、日程、模式、模型、权限、todo、任务、子代理目录、收件箱 splice、
+  后台任务、标题、图片卸载等）保留，避免删一轮对话顺手改掉会话设置。
+- **引用与约束修复**：剩余事件 seq 连续重映射，后续回合号都减一；标题
+  `messageSeqs`、压缩 `shadowedSeqs`/`shadowedRange`、图片卸载 `targets`、
+  `command/done.sourceEventSeq`、`developer/message.headerSeq`、投递
+  `throughSeq`、收件箱插入快照里被删提问的正文都同步过滤/修正；覆盖被删内容的
+  压缩组整组丢弃；替换型 surface 事件按新表面重算区间；seeded 会话的
+  `session/end-seed` 继承切分随位置重算。
+- **标题保底**：若最新标题事件因引用被删消息而失去来源，会追加一条用户标题事件
+  保留原标题文本。会话 id、归档与置顶状态不变；子代理会话和未知格式日志拒绝修改。
+- **模型记忆**：模型的 surface 折叠直接来自新事件表，所以被删轮次的内容不会
+  再进入下一次请求的上下文；共享附件按内容寻址，不会被删除。
+
 ## 说明与限制
 
 - Harness 没有删除会话的原语：会话持久化只会创建、打开、stat 和列出日志，
@@ -104,17 +135,19 @@
 
 ## 文件
 
-- `index.js` —— Host 半侧：删除操作、它做出的各种拒绝，以及手写的 Remote
-  绑定。
-- `client.js` —— 客户端半侧：菜单行、确认对话框、`sessionDeleteUi` 服务入口、
-  Remote 挂载。
+- `index.js` —— Host 半侧：服务入口、删除与重置操作、手写的 Remote 绑定。
+- `turn-rewrite.js` —— 纯事件表改写：删一轮、重编号、修复引用、重算 surface 区间。
+- `turn-delete.js` —— Host 侧安全替换流程：停活动、备份、重建、恢复、回滚。
+- `client.js` —— 客户端入口：菜单行、重置按钮、确认框、`sessionDeleteUi` 服务入口、
+  Remote 挂载，并用 `require.async('./client.turn.js')` 装载本轮删除代码块。
+- `client.turn.js` —— 「删除本轮对话」按钮（读取轮次桥选中状态）与共用确认框。
 - `cordis.patch.yml` —— 插入唯一一条 Host 行。
 - `locale/{en,zh}.json` —— 插件管理器显示元数据。
 - `icon.svg` —— 插件管理器图标。
 
 ## 测试
 
-三个测试都离线运行于已安装的 Harness，并且只使用临时目录：
+以下测试离线运行于已安装的 Harness，并且只使用临时目录：
 
 - `node test/delete-contract.mjs` —— 针对伪造的 Context 验证操作自身的语义：
   运行中拒绝、对存活 Agent 的归档保护（及其墓碑）、目录发现、删除、清理步骤，
@@ -130,6 +163,13 @@
 - `node test/host-endpoint.mjs` —— 用**真实**的 Host Gateway 的 `invoke()`
   驱动真实注册表，从而在普通、缺失、拒绝运行和停止并删除四种情形下走通手写的
   SRC 发现路径，并真正删除会话日志目录。
+- `node test/turn-contract.mjs` —— 纯事件改写契约：删首轮/末轮/唯一轮、标题保底、
+  收件箱快照去正文、surface 替换缩区间、压缩组跨越被删轮次时整组丢弃、
+  seeded 继承切分重算，以及 missing/open/invalid 拒绝。
+- `node test/turn-client-contract.mjs` —— 客户端按钮/确认框：轮次栏选中时请求带选中回合、
+  未选中或主对话退化到最新轮，确认框文案与动作入口（含重置共用路径）。
+- `node test/turn-delete-contract.mjs` —— Host 删除本轮流程：临时日志与投影缓存、
+  停止并删除、归档/置顶恢复、成功清理备份，以及恢复失败后的日志/缓存/内存条目回滚。
 
 当无法从 `$DSH_PROFILE_DIR` 解析 `@deepseek-ai/*` 时，每个测试都会跳过它依赖
 Harness 的检查（并打印原因）。
@@ -138,9 +178,10 @@ Harness 的检查（并打印原因）。
 
 profile 以链接方式指向本目录（profile 的 `package.json` 中的 `link:`）。
 客户端半侧直接从磁盘提供，所以编辑 `client.js` 后重新加载页面即生效。
-Host 半侧是一个由 Loader 只导入一次的 Node 模块，而由于没有监视任何模块根
-（`hmr.config.root: []`），**编辑 `index.js` 只有在 Harness 进程重启后才
-生效**——重新挂载那一行只会重跑已缓存的模块，而不会重新读取文件。
+Host 半侧由 Loader 导入；当前 web profile 启用了 `@local/dsh-dev-hmr`（监听本
+工作区插件树），保存 Host 源码会触发热重载。若没有该开发配置，`index.js` 的
+改动需要重启 Harness。修改 `client.turn.js` 后需要 `touch client.js` 触发入口版本号，
+再刷新页面。
 
 ## 许可证
 

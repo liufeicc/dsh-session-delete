@@ -49,7 +49,7 @@ function skip(label, reason) {
 }
 
 /** Load one browser bundle and return its `factory`'s exports. */
-async function loadClientBundle(path, requireModule) {
+async function loadClientBundle(path, requireModule, resolveAsync) {
   let definition;
   const previous = globalThis.window;
   globalThis.window = { __ModuleLoader__: { load: (value) => { definition = value; } } };
@@ -59,7 +59,9 @@ async function loadClientBundle(path, requireModule) {
     globalThis.window = previous;
   }
   if (definition === undefined) throw new Error('bundle did not register with __ModuleLoader__: ' + path);
-  return definition.factory(requireModule);
+  const requireFn = (id) => requireModule(id);
+  if (typeof resolveAsync === 'function') requireFn.async = resolveAsync;
+  return definition.factory(requireFn);
 }
 
 /** A React stand-in: the factory destructures hooks and defines components. */
@@ -113,29 +115,37 @@ function createStubContext() {
   return { ctx, contributions, registered, provided, services };
 }
 
+const turnModule = await loadClientBundle(join(here, '..', 'client.turn.js'), (id) => {
+  if (id === 'react') return ReactStub;
+  throw new Error('unexpected Client require: ' + id);
+});
 const mod = await loadClientBundle(join(here, '..', 'client.js'), (id) => {
   if (id === 'react') return ReactStub;
   throw new Error('unexpected Client require: ' + id);
+}, async (specifier) => {
+  if (specifier === './client.turn.js') return turnModule;
+  throw new Error('unexpected Client async require: ' + specifier);
 });
 
 check('client.js returns inject and apply', typeof mod.apply === 'function' && Array.isArray(mod.inject));
 check('the Client half declares the remote service', mod.inject.includes('remote') && mod.inject.includes('slots') && mod.inject.includes('locale'));
 
 const { ctx, contributions, registered, provided, services } = createStubContext();
-mod.apply(ctx);
-await Promise.resolve();
+await mod.apply(ctx);
 
 check('apply calls ctx.remote.$mount exactly once', contributions.length === 1);
 const contribution = contributions[0];
-check('the contribution declares one descriptor', contribution !== undefined && contribution.descriptors.length === 1);
-const descriptor = contribution.descriptors[0];
-check('the endpoint is sessionDelete/delete', descriptor.namespace === 'sessionDelete' && descriptor.method === 'delete');
+check('the contribution declares three descriptors', contribution !== undefined && contribution.descriptors.length === 3);
+const descriptor = contribution.descriptors.find((item) => item.method === 'delete');
+check('the delete endpoint is sessionDelete/delete', descriptor !== undefined && descriptor.namespace === 'sessionDelete' && descriptor.method === 'delete');
+check('the reset and deleteTurn endpoints are mounted too', contribution.descriptors.some((item) => item.method === 'reset') && contribution.descriptors.some((item) => item.method === 'deleteTurn'));
 check('the descriptor takes one JSON parameter named request', descriptor.parameters.length === 1 && descriptor.parameters[0].wire === 'request' && descriptor.parameters[0].source === 'json');
 check('the input codec is strict, as the Client Gateway mount requires', descriptor.parameters[0].codec.mode === 'strict');
 check('the result rides SRC JSON', descriptor.result.mode === 'src-json');
 check('the menu row is registered in sidebar.workspaces.session.menu.item', registered.some((definition) => definition.name === 'sidebar.workspaces.session.menu.item' && definition.id === 'session-delete'));
 check('the confirmation dialog is registered in shell.overlay', registered.some((definition) => definition.name === 'shell.overlay' && definition.id === 'session-delete.confirm'));
-check('exactly two slot registrations were made', registered.length === 2);
+check('five slot registrations were made', registered.length === 5, String(registered.length));
+check('the reset and delete-turn buttons sit beside the composer tools', registered.some((definition) => definition.id === 'reset' && definition.order === 41) && registered.some((definition) => definition.id === 'delete-turn' && definition.order === 42));
 
 /*
  * The dialog is also a service: another Client plugin (today the tiled panel's
@@ -206,8 +216,9 @@ if (requireProfile === undefined) {
   skip('the real Client Gateway mounts the namespace', 'the installed Harness is not resolvable');
 } else {
   const cordis = await import(pathToFileURL(requireProfile.resolve('@deepseek-ai/cordis')).href);
-  const registryModule = await loadClientBundle(requireProfile.resolve('@deepseek-ai/dsh-typert-registry/client'), (id) => {
+  const registryModule = await loadClientBundle(join(dirname(requireProfile.resolve('@deepseek-ai/dsh-typert-registry/package.json')), 'lib', 'client.browser.js'), (id) => {
     if (id === '@deepseek-ai/cordis') return cordis;
+    if (id === 'zod') return requireProfile('zod');
     throw new Error('unexpected registry require: ' + id);
   });
 
@@ -264,7 +275,7 @@ if (requireProfile === undefined) {
     const pageCtx = new cordis.Context();
     pageCtx.provide('connection', connection);
     await registryModule.apply(pageCtx);
-    const gatewayModule = await loadClientBundle(requireProfile.resolve('@deepseek-ai/dsh-api-gateway/client'), (id) => {
+    const gatewayModule = await loadClientBundle(join(dirname(requireProfile.resolve('@deepseek-ai/dsh-api-gateway/package.json')), 'lib', 'client.browser.js'), (id) => {
       if (id === '@deepseek-ai/cordis') return cordis;
       if (id === '@deepseek-ai/dsh-typert-protocol') return requireProfile('@deepseek-ai/dsh-typert-protocol');
       if (id === '@deepseek-ai/dsh-client-store') {
@@ -294,6 +305,11 @@ if (requireProfile === undefined) {
       // `stopActivity` field, which the single JSON `request` parameter carries.
       await service.delete({ sessionId: 'session-offline-check', stopActivity: true });
       check('stopActivity travels inside the request argument', calls.length === 2 && calls[1].args.request.stopActivity === true);
+
+      await service.deleteTurn({ sessionId: 'session-offline-check', turn: 2 });
+      check('deleteTurn reaches its own endpoint with sessionId and turn',
+        calls.length === 3 && calls[2].endpoint === 'sessionDelete/deleteTurn'
+        && calls[2].args.request.sessionId === 'session-offline-check' && calls[2].args.request.turn === 2);
     }
   } finally {
     if (previousWebSocket === undefined) delete globalThis.WebSocket;

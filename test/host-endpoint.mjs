@@ -82,6 +82,7 @@ if (resolve === undefined) {
     check('the real Typert registry is mounted', ctx.get('typert') !== undefined);
 
     const host = new gateway.TypertGatewayService(ctx);
+    const peer = { signal: new AbortController().signal, principal: { kind: 'owner' } };
     const detached = [];
     const archived = [];
     const agents = new Map();
@@ -120,6 +121,7 @@ if (resolve === undefined) {
       namespace: 'sessionDelete',
       method: 'delete',
       args: { request: { sessionId } },
+      peer,
     });
     check('the real Gateway resolved the SRC endpoint and invoked it', result !== undefined && result.deleted === true);
     check('the durable log directory is gone', (await stat(directory).then(() => false, () => true)));
@@ -129,6 +131,7 @@ if (resolve === undefined) {
       namespace: 'sessionDelete',
       method: 'delete',
       args: { request: { sessionId } },
+      peer,
     });
     check('a second call reports the Session as missing', missing !== undefined && missing.deleted === false && missing.reason === 'missing');
 
@@ -136,6 +139,7 @@ if (resolve === undefined) {
       namespace: 'sessionDelete',
       method: 'delete',
       args: { request: { sessionId: 'session-99999999-9999-9999-9999-999999999999' } },
+      peer,
     });
     check('an unknown Session reports missing', live !== undefined && live.deleted === false && live.reason === 'missing');
 
@@ -145,6 +149,7 @@ if (resolve === undefined) {
       namespace: 'sessionDelete',
       method: 'delete',
       args: { request: { sessionId: runningId } },
+      peer,
     });
     check('a running Session is refused over the wire', refused !== undefined && refused.deleted === false && refused.reason === 'running');
     check('the refusal left the log alone', await stat(runningDir).then(() => true, () => false));
@@ -153,6 +158,7 @@ if (resolve === undefined) {
       namespace: 'sessionDelete',
       method: 'delete',
       args: { request: { sessionId: runningId, stopActivity: true } },
+      peer,
     });
     check('stopActivity deletes the running Session', stopped !== undefined && stopped.deleted === true && stopped.guarded === true);
     check('the running Session was archived with stopActivity', archived.includes(runningId + ':true'));

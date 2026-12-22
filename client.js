@@ -151,21 +151,23 @@ window.__ModuleLoader__.load({
     };
 
     /**
-     * The one Remote method of this package: the Host `delete` operation.
+     * 本包的三个 Remote 方法：删会话、重置会话、删除一轮对话。
      *
-     * Two Client-side rules shape this descriptor. `ctx.remote.$mount` insists
-     * that every input codec be `strict` (a plugin's own wire input is never
-     * validated by a generated schema), while the Client Typert registry demands
-     * that a strict codec also expose a `create()` schema factory — so the input
-     * carries a permissive pass-through factory. Nothing re-validates the value
-     * with it: the args travel to the Host as written, and the Host operation
-     * checks its input itself. The result needs no codec work (SRC JSON).
+     * 描述符手写有两条硬约束：`ctx.remote.$mount` 要求输入编解码器是
+     * `strict`，客户端 Typert 注册表又要求严格编解码器带 `create()` 工厂；
+     * 这里用一个宽松的直通工厂，真正的输入校验由 Host 操作自己做（SRC JSON
+     * 结果不需要再写结果编解码器）。
      */
-    const REMOTE_DESCRIPTORS = [{
-      id: PLUGIN_ID + '#sessionDelete/delete',
+    const REMOTE_METHODS = [
+      ['delete', 'DeleteSessionRequest'],
+      ['reset', 'ResetSessionRequest'],
+      ['deleteTurn', 'DeleteTurnRequest'],
+    ];
+    const REMOTE_DESCRIPTORS = REMOTE_METHODS.map(([method, typeSymbol]) => ({
+      id: PLUGIN_ID + '#sessionDelete/' + method,
       service: SERVICE_KEY,
       namespace: SERVICE_KEY,
-      method: 'delete',
+      method,
       invocation: { kind: 'direct' },
       parameters: [{
         name: 'request',
@@ -173,30 +175,21 @@ window.__ModuleLoader__.load({
         source: 'json',
         codec: {
           mode: 'strict',
-          typeSymbol: PLUGIN_ID + '#DeleteSessionRequest',
+          typeSymbol: PLUGIN_ID + '#' + typeSymbol,
           create: () => ({ parse: (value) => value }),
         },
       }],
       result: { mode: 'src-json' },
-    }, {
-      /* 重置会话：清空全部历史但保留同一个 session id。 */
-      id: PLUGIN_ID + '#sessionDelete/reset',
-      service: SERVICE_KEY,
-      namespace: SERVICE_KEY,
-      method: 'reset',
-      invocation: { kind: 'direct' },
-      parameters: [{
-        name: 'request',
-        wire: 'request',
-        source: 'json',
-        codec: {
-          mode: 'strict',
-          typeSymbol: PLUGIN_ID + '#ResetSessionRequest',
-          create: () => ({ parse: (value) => value }),
-        },
-      }],
-      result: { mode: 'src-json' },
-    }];
+    }));
+
+    /**
+     * 删除本轮对话的客户端代码块（`client.turn.js`）。入口保持精简（AGENTS.md
+     * 的 800 行上限），由浏览器模块系统的包内代码块机制按文件版本加载；加载
+     * 失败会让插件挂载失败并显式报错，而不是悄悄少一个按钮。
+     */
+    const turnChunk = typeof require.async === 'function'
+      ? require.async('./client.turn.js')
+      : Promise.reject(new Error('client module loader 不支持包内代码块（require.async 缺失）'));
 
     /** Small trash glyph for the menu row. */
     function TrashIcon() {
@@ -271,98 +264,6 @@ window.__ModuleLoader__.load({
         'aria-label': t('reset.button'),
         onClick: () => openReset(sessionId),
       }, ResetIcon());
-    }
-
-    /**
-     * 重置确认框。
-     *
-     * 走 `sessionDeleteUi` 同一套 overlay 机制，文案单独一套：重置不是删除会话，
-     * 会话 id 会保留（分派图/会议/工作说明都还指着它）。
-     */
-    function ResetConfirmDialog({ resetStore, resetSession, t }) {
-      const request = useSyncExternalStore(resetStore.subscribe, resetStore.getSnapshot);
-      const [busy, setBusy] = useState(false);
-      const [error, setError] = useState(null);
-      const target = request === null ? null : request.sessionId;
-      const dialogRef = useRef(null);
-
-      useEffect(() => {
-        setBusy(false);
-        setError(null);
-      }, [target]);
-
-      const close = useCallback(() => {
-        if (!busy) resetStore.set(null);
-      }, [busy, resetStore]);
-
-      useEffect(() => {
-        if (target === null) return undefined;
-        const onKeyDown = (event) => {
-          if (event.key !== 'Escape') return;
-          event.stopPropagation();
-          close();
-        };
-        document.addEventListener('keydown', onKeyDown, true);
-        return () => document.removeEventListener('keydown', onKeyDown, true);
-      }, [target, close]);
-
-      useEffect(() => {
-        if (target === null) return;
-        const node = dialogRef.current;
-        if (node !== null && typeof node.focus === 'function') node.focus();
-      }, [target]);
-
-      if (request === null) return null;
-
-      const run = () => {
-        if (busy) return;
-        setBusy(true);
-        setError(null);
-        resetSession(request.sessionId).then(() => {
-          resetStore.set(null);
-          /*
-           * 重载整页。
-           *
-           * 会话在 Host 侧已经换成空的了，但正开着的对话视图还持有旧的内存快照
-           * （消息列表、事件流都是旧的）。重载页面让它按 session id 重新拉一次，
-           * 也是唯一不依赖内部私有接口的做法。
-           */
-          if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
-            window.location.reload();
-          }
-        }).catch((reason) => {
-          setBusy(false);
-          setError(reason instanceof Error ? reason.message : String(reason));
-        });
-      };
-
-      return h('div', { className: css.overlay },
-        h('div', { className: css.mask, onClick: close, 'aria-hidden': true }),
-        h('div', {
-          className: css.dialog,
-          role: 'alertdialog',
-          'aria-modal': true,
-          'aria-label': t('reset.title'),
-          tabIndex: -1,
-          ref: dialogRef,
-        },
-          h('h2', { className: css.title }, t('reset.title')),
-          h('p', { className: css.desc }, t('reset.desc', { title: request.displayTitle || t('reset.untitled') })),
-          h('p', { className: css.note }, t('reset.note')),
-          error === null ? null : h('p', { className: css.error }, error),
-          h('div', { className: css.footer },
-            h('button', {
-              type: 'button',
-              className: css.button,
-              disabled: busy,
-              onClick: close,
-            }, t('dialog.cancel')),
-            h('button', {
-              type: 'button',
-              className: css.button + ' ' + css.buttonDanger,
-              disabled: busy,
-              onClick: run,
-            }, t('reset.confirm')))));
     }
 
     /** The dialog's own copy of one refusal or failure. */
@@ -491,7 +392,11 @@ window.__ModuleLoader__.load({
     }
 
     /** Client half: stylesheet, dictionaries, the Remote namespace, row and dialog. */
-    function apply(ctx) {
+    async function apply(ctx) {
+      const turn = await turnChunk;
+      Object.assign(zh, turn.zh);
+      Object.assign(en, turn.en);
+      const { TurnActionDialog, TurnDeleteButton } = turn.createTurnActions({ css, TrashIcon });
       ctx.effect(() => {
         if (typeof document === 'undefined') return () => {};
         const existing = document.querySelector('style[data-plugin-css=' + JSON.stringify(CSS_ID) + ']');
@@ -581,13 +486,23 @@ window.__ModuleLoader__.load({
         return result.value;
       };
 
-      /** 待确认的重置：`{ sessionId, displayTitle }`，按钮与确认框共用。 */
-      const resetStore = createSnapshotStore(null);
+      /**
+       * 待确认的会话轮次动作：`{ kind: 'reset' | 'deleteTurn', ... }`。
+       * 重置与删除本轮共用一扇确认框和一套 overlay 样式。
+       */
+      const turnActionStore = createSnapshotStore(null);
 
       /** 打开重置确认框。 */
       const openReset = (sessionId) => {
         if (typeof sessionId !== 'string' || sessionId === '') return;
-        resetStore.set({ sessionId, displayTitle: '' });
+        turnActionStore.set({ kind: 'reset', sessionId, displayTitle: '' });
+      };
+
+      /** 打开删除本轮确认框；`turn` 省略时 Host 会删最新一轮。 */
+      const openTurnDelete = (request) => {
+        if (request === null || typeof request !== 'object') return;
+        if (typeof request.sessionId !== 'string' || request.sessionId === '') return;
+        turnActionStore.set({ ...request, kind: 'deleteTurn' });
       };
 
       /**
@@ -630,12 +545,53 @@ window.__ModuleLoader__.load({
       }, DeleteConfirmDialog));
 
       /* 重置的确认框。和删除共用一套 overlay 样式，文案各说各的。 */
+      /** 调 Host 的 deleteTurn 并去掉 Remote 的 `{ ok, value }` 外壳。 */
+      const deleteTurn = async (sessionId, turn, stopActivity) => {
+        const service = ctx.get('remote.' + SERVICE_KEY);
+        if (service === undefined) {
+          throw new Error(mountFailure === null
+            ? t('turnDelete.notMounted')
+            : t('turnDelete.notMounted') + ' — ' + mountFailure);
+        }
+        const payload = { sessionId, stopActivity: stopActivity === true };
+        if (typeof turn === 'number') payload.turn = turn;
+        const result = await service.deleteTurn(payload);
+        if (result.ok !== true) {
+          throw new Error(result.error === undefined ? t('turnDelete.failed') : result.error.message);
+        }
+        return result.value;
+      };
+
+      /** 删除本轮失败的本地化文案；未知原因带上 Host 原文。 */
+      const turnDeleteFailureText = (outcome) => {
+        const reason = outcome?.reason;
+        if (reason === 'running') return t('reason.running');
+        if (reason === 'missing' || reason === 'open' || reason === 'subagent' || reason === 'invalid') {
+          return t('turnDelete.reason.' + reason);
+        }
+        const detail = outcome?.message ?? reason;
+        return t('turnDelete.failed') + (detail === undefined ? '' : ': ' + String(detail));
+      };
+
+      /** 确认框的统一动作入口：重置与删除本轮各自完成后都返回 `{ ok }`。 */
+      const runTurnAction = async (request, stopActivity) => {
+        if (request.kind === 'reset') {
+          await resetSession(request.sessionId);
+          return { ok: true };
+        }
+        const outcome = await deleteTurn(request.sessionId, request.turn, stopActivity);
+        if (outcome?.deleted !== true) {
+          return { ok: false, reason: outcome?.reason, text: turnDeleteFailureText(outcome) };
+        }
+        return { ok: true };
+      };
+
       ctx.slots.inject(OVERLAY_SLOT, () => ctx.slots.register({
         name: OVERLAY_SLOT,
         id: 'session-delete.reset-confirm',
         locale: NS,
-        inject: () => ({ resetStore, resetSession }),
-      }, ResetConfirmDialog));
+        inject: () => ({ turnActionStore, runTurnAction }),
+      }, TurnActionDialog));
 
       /* 输入框工具行的「重置」按钮，排在 BTW（order 40）右边。 */
       ctx.slots.inject(INPUT_LEFT_SLOT, () => ctx.slots.register({
@@ -645,6 +601,15 @@ window.__ModuleLoader__.load({
         locale: NS,
         inject: () => ({ openReset }),
       }, ResetButton));
+
+      /* 「重置」右边的「删除本轮对话」按钮（order 42）。 */
+      ctx.slots.inject(INPUT_LEFT_SLOT, () => ctx.slots.register({
+        name: INPUT_LEFT_SLOT,
+        id: 'delete-turn',
+        order: 42,
+        locale: NS,
+        inject: () => ({ openTurnDelete }),
+      }, TurnDeleteButton));
     }
 
     return {

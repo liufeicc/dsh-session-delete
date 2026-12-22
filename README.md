@@ -3,7 +3,8 @@ English | [中文](README.zh-CN.md)
 # dsh-session-delete
 
 Local DSH bundle: a **Delete session** row in the sidebar session menu that
-permanently removes one Session.
+permanently removes one Session, plus **Reset session** and **Delete this turn**
+buttons in the composer toolbar.
 
 ## What it adds
 
@@ -21,6 +22,12 @@ permanently removes one Session.
   the panes that were pinned to that Session.
 - One Host operation, exposed to the browser over the Typert Gateway as the
   Remote endpoint `sessionDelete/delete`.
+- A **Delete this turn** button (`conversation.input.left`, order 42, right of the
+  reset button) with a shared confirmation dialog. It calls the Remote endpoint
+  `sessionDelete/deleteTurn`, removing the selected turn (or the latest turn when
+  no turn card is selected) from the visible transcript and model memory. The
+  Client reads the selection from `window.__dshTurnRailBridge`; without that
+  bridge it deletes the latest turn.
 
 ## Behaviour
 
@@ -92,6 +99,31 @@ permanently removes one Session.
 - After success the Client reloads the page so the conversation view refetches
   the empty Session by id.
 
+### Delete this turn (`sessionDelete/deleteTurn`)
+
+- **Target**: the Client passes the selected turn from the tiled-pane turn rail;
+  the main conversation omits it and the Host chooses the last `turn/start`.
+  Running Sessions are refused unless the user chooses **Stop and delete**.
+- **Safe replacement**: read the full log through `controller.inspect`, compute
+  the rewritten event table with the pure `turn-rewrite.js`, close the
+  persistence writer, move the old log to `storages/session-turn-backups`, clear
+  the projection cache and in-memory store entries, write a new log under the
+  same session id, then resume through `controller.resolveAgent`. Only after
+  success is the backup removed; every failure restores the old log, cache,
+  store entries, archive and pin state.
+- **Rewrite rules**: all conversational content in the target turn is removed;
+  session-state records (goals, schedules, modes, model/permission settings,
+  todo, jobs, subagent catalog, inbox splices, title, image offload, etc.) stay.
+  Remaining seqs are remapped densely and later turns are renumbered by one.
+  Title refs, compaction ranges, image offload targets, command source refs,
+  developer header refs, delivery watermarks and inbox snapshots are repaired;
+  compaction groups overlapping the removed content are dropped whole; surface
+  replacements recompute their spans; seeded inherited cuts are recomputed. If
+  the newest title loses its message refs, a user title event preserves its text.
+- **Model memory**: the model's surface fold is derived from the new event
+  table, so the deleted turn never re-enters the next request context. Shared
+  attachments are content-addressed and untouched.
+
 ## Notes and limits
 
 - There is no Harness Session-deletion primitive: session persistence only
@@ -124,18 +156,25 @@ permanently removes one Session.
 
 ## Files
 
-- `index.js` — the Host half: the deletion operation, its refusals, and the
+- `index.js` — the Host half: service entry, delete/reset operations, and the
   hand-written Remote binding.
-- `client.js` — the Client half: menu row, confirmation dialog, the
-  `sessionDeleteUi` service entry point, Remote mount.
+- `turn-rewrite.js` — pure event-table rewrite: delete one turn, renumber, repair
+  references and recompute surface spans.
+- `turn-delete.js` — Host-side safe replacement: stop/archive, backup, rebuild,
+  resume, rollback.
+- `client.js` — Client entry: menu row, reset button, confirmation dialogs, the
+  `sessionDeleteUi` service entry point, Remote mount, and the
+  `require.async('./client.turn.js')` chunk loader.
+- `client.turn.js` — the Delete this turn button (reads the turn-rail selection)
+  and the shared confirmation dialog.
 - `cordis.patch.yml` — inserts the single Host row.
 - `locale/{en,zh}.json` — Plugin Manager display metadata.
 - `icon.svg` — Plugin Manager artwork.
 
 ## Tests
 
-All three run offline against the installed Harness and use only temporary
-directories:
+The following tests run offline against the installed Harness and use only
+temporary directories:
 
 - `node test/delete-contract.mjs` — the operation's own semantics against a fake
   Context: the running refusal, the archival guard (and its tombstone) for a live
@@ -155,6 +194,16 @@ directories:
   against the real registry, so the hand-written SRC discovery path is exercised
   for the plain, missing, refused-running, and stop-and-delete cases, and the
   Session log directory is really removed.
+- `node test/turn-contract.mjs` — pure rewrite contracts: delete first/last/only
+  turn, title fallback, inbox snapshot scrubbing, shrinking surface replacements,
+  dropping overlapping compaction groups, seeded inherited-cut recomputation, and
+  missing/open/invalid refusals.
+- `node test/turn-client-contract.mjs` — Client button/dialog: selecting a turn
+  card sends that turn, no selection and the main view fall back to the latest
+  turn, and the shared dialog keeps both delete-turn and reset copy/actions.
+- `node test/turn-delete-contract.mjs` — Host delete-turn flow with temp logs and
+  projection caches: stop-and-delete, archive/pin restoration, backup cleanup on
+  success, and rollback of logs/cache/store entries after a resume failure.
 
 Each test skips its Harness-dependent checks (with the reason printed) when
 `@deepseek-ai/*` cannot be resolved from `$DSH_PROFILE_DIR`.
@@ -163,10 +212,11 @@ Each test skips its Harness-dependent checks (with the reason printed) when
 
 A profile links this directory (`link:` in the profile's `package.json`). The
 Client half is served from disk, so editing `client.js` is live after a page
-reload. The Host half is a Node module imported once by the Loader, and since no
-module roots are watched (`hmr.config.root: []`), **editing `index.js` takes
-effect only after the Harness process restarts** — re-mounting the row re-runs
-the cached module, it does not re-read the file.
+reload. This workspace profile enables `@local/dsh-dev-hmr` (watching the
+workspace plugin tree), so saving Host sources reloads the plugin. Without that
+dev configuration, **editing `index.js` takes effect only after the Harness
+process restarts**. After editing `client.turn.js`, touch `client.js` to bump the
+entry version before refreshing the page.
 
 ## License
 

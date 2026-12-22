@@ -35,6 +35,7 @@
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { deleteTurnImpl } from './turn-delete.js';
 
 /** Loader row id, and the plugin's own stable name. */
 export const name = 'session-delete';
@@ -52,14 +53,16 @@ const IDLE_TIMEOUT_MS = 5000;
 const REMOTE_METHODS = '@deepseek-ai/dsh-typert-protocol/remote-methods';
 
 /**
- * The Remote method marker set of this Service, shaped exactly like the one
- * `@Remote('delete')` records: a versioned, frozen prototype descriptor.
+ * The Remote method marker set of this Service (`delete` / `reset` / `deleteTurn`),
+ * shaped exactly like generated Remote descriptors: a versioned, frozen prototype
+ * descriptor.
  */
 const REMOTE_MARKERS = Object.freeze({
   version: 1,
   methods: Object.freeze([
     Object.freeze({ method: 'delete', invocation: Object.freeze({ kind: 'direct' }) }),
     Object.freeze({ method: 'reset', invocation: Object.freeze({ kind: 'direct' }) }),
+    Object.freeze({ method: 'deleteTurn', invocation: Object.freeze({ kind: 'direct' }) }),
   ]),
 });
 
@@ -530,6 +533,19 @@ class SessionDeleteService {
     }
 
     return { reset: true, sessionId, created: created?.sessionId === sessionId, visible };
+  }
+
+  /**
+   * 删除会话里指定的一轮对话（不删除会话本身）。
+   *
+   * 请求形状：`{ sessionId, turn?, stopActivity? }`。`turn` 是日志里的回合号；
+   * 省略时删最新一轮（输入框按钮在未选中轮次卡片时的默认行为）。
+   * 具体的安全替换、回滚和恢复流程在 `turn-delete.js`。
+   * @param request - 线缆请求。
+   * @returns `{ deleted: true, ... }`，或 `{ deleted: false, reason, message? }`。
+   */
+  async deleteTurn(request) {
+    return deleteTurnImpl(this, request);
   }
 
   /**

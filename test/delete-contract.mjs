@@ -125,12 +125,12 @@ try {
   check('the binding key and namespace match', binding.serviceKey === SERVICE_KEY && binding.namespace === SERVICE_KEY);
   const markers = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(service), '@deepseek-ai/dsh-typert-protocol/remote-methods');
   const marker = markers === undefined ? undefined : markers.value;
-  /* 现在有两个方法：delete 与 reset（保留 session id 的清空）。 */
+  /* 现在有三个方法：delete、reset（保留 session id 的清空）与 deleteTurn（删除一轮）。 */
   check('the prototype carries a version 1 marker list',
-    marker !== undefined && marker.version === 1 && marker.methods.length === 2,
+    marker !== undefined && marker.version === 1 && marker.methods.length === 3,
     marker === undefined ? 'no marker' : String(marker.methods.length));
-  check('the marker list names delete and reset',
-    marker !== undefined && marker.methods.map((m) => m.method).sort().join(',') === 'delete,reset',
+  check('the marker list names delete, reset and deleteTurn',
+    marker !== undefined && marker.methods.map((m) => m.method).sort().join(',') === 'delete,deleteTurn,reset',
     marker === undefined ? 'no marker' : marker.methods.map((m) => m.method).join(','));
   check('the marker exports delete as a direct method', marker.methods[0].method === 'delete' && marker.methods[0].invocation.kind === 'direct');
   const implementation = Object.getPrototypeOf(service)[marker.methods[0].method];

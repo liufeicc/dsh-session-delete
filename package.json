@@ -2,7 +2,7 @@
   "name": "@local/dsh-session-delete",
   "version": "1.0.0",
   "private": true,
-  "description": "Delete or reset a Session: a sidebar row, a reset button beside the composer tools, confirmation dialogs, and the Host operations that remove its log or clear it while keeping its id",
+  "description": "Delete, reset, or delete one turn from a Session: sidebar/menu actions, composer buttons, confirmation dialogs, and the Host operations that rewrite the durable log while keeping the session id",
   "type": "module",
   "icon": "./icon.svg",
   "exports": {
@@ -14,7 +14,10 @@
   },
   "files": [
     "index.js",
+    "turn-rewrite.js",
+    "turn-delete.js",
     "client.js",
+    "client.turn.js",
     "cordis.patch.yml",
     "icon.svg",
     "locale/*.json"
