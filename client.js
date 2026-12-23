@@ -573,17 +573,73 @@ window.__ModuleLoader__.load({
         return t('turnDelete.failed') + (detail === undefined ? '' : ': ' + String(detail));
       };
 
-      /** 确认框的统一动作入口：重置与删除本轮各自完成后都返回 `{ ok }`。 */
+      /**
+       * 让当前打开的对话视图重新拉取这个会话的完整事件窗口。
+       *
+       * Host 删除一轮后日志已被重写，但浏览器里的 Session 仍持有删除前的
+       * `eventSource` 快照。`sessions.binding(sessionId).session.resync()` 会
+       * 丢弃旧事件流并从 Host 重新打开（open），随后对话视图通过既有订阅刷新。
+       * 这里不重载整页；只有拿不到这个会话或 DSH 升级移除了 resync 时才退回
+       * 整页刷新（由调用方根据返回值决定）。
+       *
+       * 删除一轮会让日志里的 seq 整体前移（变小）。重开后的 follow 快照虽然
+       * 带着新的 projections 基线，但客户端的 ProjectionValueStore 按“高 seq
+       * 胜出”合并：旧投影的 seq 比新基线还大，不先清掉的话 turnOutline/title
+       * 等会停留在删除前的值。因此先 clear 再 resync，让新基线重新灌入。
+       *
+       * @param sessionId - 已重写日志的会话 id。
+       * @returns 是否成功重新打开；没有打开中的会话或接口不可用时为 false。
+       */
+      const resyncSessionView = async (sessionId) => {
+        const sessions = ctx.get('sessions');
+        if (sessions === undefined || sessions === null || typeof sessions.binding !== 'function') return false;
+        const binding = sessions.binding(sessionId);
+        const session = binding === undefined || binding === null ? undefined : binding.session;
+        if (session === undefined || session === null || typeof session.resync !== 'function') return false;
+        const projections = session.projections;
+        if (projections !== undefined && projections !== null && typeof projections.clear === 'function') {
+          projections.clear();
+        }
+        await session.resync();
+        /* 会话列表行（标题/空会话/运行中）顺带做一次基线刷新；失败不影响对话视图。 */
+        if (typeof sessions.refresh === 'function') {
+          try {
+            void Promise.resolve(sessions.refresh()).catch(() => {});
+          } catch {
+            /* 列表刷新失败不影响重同步 */
+          }
+        }
+        return true;
+      };
+
+      /** 清掉平铺窗格轮次栏对本次删除轮次的选中，避免编号前移后误指向另一轮。 */
+      const clearTurnRailSelection = (sessionId) => {
+        if (typeof window === 'undefined') return;
+        const bridge = window.__dshTurnRailBridge;
+        if (bridge === undefined || bridge === null || typeof bridge.selectTurn !== 'function') return;
+        bridge.selectTurn(sessionId, undefined);
+      };
+
+      /**
+       * 确认框的统一动作入口：重置与删除本轮各自完成后返回 `{ ok, reload? }`。
+       * 重置会重建会话，保持原有的整页刷新；删除一轮先尝试只重新拉取该会话。
+       */
       const runTurnAction = async (request, stopActivity) => {
         if (request.kind === 'reset') {
           await resetSession(request.sessionId);
-          return { ok: true };
+          return { ok: true, reload: true };
         }
         const outcome = await deleteTurn(request.sessionId, request.turn, stopActivity);
         if (outcome?.deleted !== true) {
           return { ok: false, reason: outcome?.reason, text: turnDeleteFailureText(outcome) };
         }
-        return { ok: true };
+        clearTurnRailSelection(request.sessionId);
+        try {
+          if (await resyncSessionView(request.sessionId)) return { ok: true, reload: false };
+        } catch (error) {
+          console.warn('[session-delete] 删除本轮后重新拉取会话失败，退回整页刷新:', error);
+        }
+        return { ok: true, reload: true };
       };
 
       ctx.slots.inject(OVERLAY_SLOT, () => ctx.slots.register({

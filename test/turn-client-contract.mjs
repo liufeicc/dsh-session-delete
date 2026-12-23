@@ -169,7 +169,8 @@ const walk = (node, visit) => {
 
 /* ---------- 确认框：选中轮次的文案与确认动作 ---------- */
 {
-  globalThis.window = {};
+  let reloads = 0;
+  globalThis.window = { location: { reload: () => { reloads += 1; } } };
   let snapshot = {
     kind: 'deleteTurn', sessionId: 's1', turn: 2, ordinal: 2, total: 2, selected: true, prompt: 'Q2',
   };
@@ -181,7 +182,7 @@ const walk = (node, visit) => {
   const calls = [];
   const runTurnAction = (request, stopActivity) => {
     calls.push({ request, stopActivity });
-    return Promise.resolve({ ok: true });
+    return Promise.resolve({ ok: true, reload: false });
   };
   const tree = TurnActionDialog({ turnActionStore: store, runTurnAction, t });
   const headings = [];
@@ -202,15 +203,17 @@ const walk = (node, visit) => {
     calls.length === 1 && calls[0].request.turn === 2 && calls[0].request.kind === 'deleteTurn' && calls[0].stopActivity === false,
     JSON.stringify(calls[0]));
   check('成功后清空待确认请求', snapshot === null);
+  check('动作入口返回 reload=false 时不重载整页', reloads === 0, String(reloads));
 }
 
 /* ---------- 确认框：重置文案仍正确 ---------- */
 {
-  globalThis.window = {};
+  let reloads = 0;
+  globalThis.window = { location: { reload: () => { reloads += 1; } } };
   let snapshot = { kind: 'reset', sessionId: 's1', displayTitle: '测试会话' };
   const store = { subscribe: () => () => {}, getSnapshot: () => snapshot, set: (value) => { snapshot = value; } };
   const calls = [];
-  const tree = TurnActionDialog({ turnActionStore: store, runTurnAction: (request, stopActivity) => { calls.push({ request, stopActivity }); return Promise.resolve({ ok: true }); }, t });
+  const tree = TurnActionDialog({ turnActionStore: store, runTurnAction: (request, stopActivity) => { calls.push({ request, stopActivity }); return Promise.resolve({ ok: true, reload: true }); }, t });
   const allText = textOf(tree);
   check('重置确认框仍显示重置标题和说明',
     allText.includes('reset.title') && allText.includes('reset.desc') && allText.includes('title=测试会话'),
@@ -225,6 +228,7 @@ const walk = (node, visit) => {
   danger.props.onClick();
   await new Promise((resolve) => setImmediate(resolve));
   check('重置确认按钮调用同一个动作入口', calls.length === 1 && calls[0].request.kind === 'reset' && calls[0].stopActivity === false);
+  check('重置动作返回 reload=true 时仍重载整页', reloads === 1, String(reloads));
 }
 
 globalThis.window = previousWindow;

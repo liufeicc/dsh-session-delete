@@ -212,10 +212,11 @@ window.__ModuleLoader__.load({
           }
           turnActionStore.set(null);
           /*
-           * 重载整页：Host 侧日志已经换成新的，但当前对话视图还持有旧的内存快照
-           * （事件序号也可能整体前移）。重载让它按 session id 重新拉一次。
+           * 删除一轮时入口已经重新拉取当前会话（resync），这里只在无法重新拉取
+           * 或重置会话时整页刷新。动作入口用 `reload: false` 明确告诉确认框无需刷新。
            */
-          if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
+          if (outcome.reload !== false
+            && typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
             window.location.reload();
           }
         }).catch((reason) => {

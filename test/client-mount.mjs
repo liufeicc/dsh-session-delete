@@ -203,6 +203,58 @@ check('confirming calls the Host namespace with the same session', deleteCalls.l
 check('the caller is told the session is gone', notified === 'session-from-pane');
 check('the pending deletion is cleared afterwards', dialogProps().requestStore.getSnapshot() === null);
 
+/*
+ * 删除本轮成功后：入口用 sessions.binding(id).session.resync() 重新拉取该会话，
+ * 并清掉轮次栏选中；确认框拿到 reload:false，不会重载整页。没有打开中的会话时
+ * 才退回整页刷新。
+ */
+{
+  const previousWindow = globalThis.window;
+  const cleared = [];
+  let reloads = 0;
+  globalThis.window = {
+    __dshTurnRailBridge: { selectTurn: (sessionId, turn) => cleared.push([sessionId, turn]) },
+    location: { reload: () => { reloads += 1; } },
+  };
+  const resyncs = [];
+  const order = [];
+  services.set('sessions', {
+    binding: () => ({
+      session: {
+        projections: { clear: () => { order.push('projections.clear'); } },
+        resync: async () => { order.push('resync'); resyncs.push('session-turn'); },
+      },
+    }),
+  });
+  const previousRemote = services.get('remote.sessionDelete');
+  services.set('remote.sessionDelete', {
+    deleteTurn: async (request) => ({ ok: true, value: { deleted: true, sessionId: request.sessionId, turn: request.turn } }),
+    reset: async () => ({ ok: true, value: { reset: true } }),
+  });
+  const actionOverlay = registered.find((definition) => definition.id === 'session-delete.reset-confirm');
+  const action = actionOverlay.inject();
+  const result = await action.runTurnAction({ kind: 'deleteTurn', sessionId: 'session-turn', turn: 2 }, false);
+  check('删除本轮成功后重新打开当前会话而不是整页刷新',
+    result.ok === true && result.reload === false && resyncs.length === 1 && resyncs[0] === 'session-turn',
+    JSON.stringify(result) + ' resyncs=' + JSON.stringify(resyncs));
+  check('重同步前先清掉旧投影，避免高 seq 旧值盖住新基线',
+    order.length === 2 && order[0] === 'projections.clear' && order[1] === 'resync', JSON.stringify(order));
+  check('删除后清掉轮次栏选中状态',
+    cleared.length === 1 && cleared[0][0] === 'session-turn' && cleared[0][1] === undefined,
+    JSON.stringify(cleared));
+  services.set('sessions', { binding: () => ({ session: { resync: async () => { throw new Error('resync failed'); } } }) });
+  const throwing = await action.runTurnAction({ kind: 'deleteTurn', sessionId: 'session-turn', turn: 2 }, false);
+  check('重同步失败时退回整页刷新', throwing.ok === true && throwing.reload === true, JSON.stringify(throwing));
+  services.set('sessions', { binding: () => undefined });
+  const fallback = await action.runTurnAction({ kind: 'deleteTurn', sessionId: 'session-turn', turn: 2 }, false);
+  check('没有打开中的会话时退回整页刷新', fallback.ok === true && fallback.reload === true, JSON.stringify(fallback));
+  const resetOutcome = await action.runTurnAction({ kind: 'reset', sessionId: 'session-turn' }, false);
+  check('重置会话保持原来的整页刷新', resetOutcome.ok === true && resetOutcome.reload === true, JSON.stringify(resetOutcome));
+  services.set('remote.sessionDelete', previousRemote);
+  services.delete('sessions');
+  globalThis.window = previousWindow;
+}
+
 let requireProfile;
 try {
   requireProfile = createRequire(join(process.env.DSH_PROFILE_DIR ?? '', 'noop.js'));

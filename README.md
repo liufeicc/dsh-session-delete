@@ -123,6 +123,14 @@ buttons in the composer toolbar.
 - **Model memory**: the model's surface fold is derived from the new event
   table, so the deleted turn never re-enters the next request context. Shared
   attachments are content-addressed and untouched.
+- **In-place refresh**: on success the Client clears that session's client-side
+  projection cache first (deleting a turn shrinks the log seqs, so old projection
+  rows carry higher seqs and `ProjectionValueStore.seed`'s higher-seq-wins rule
+  would otherwise reject the fresh baseline), then calls
+  `sessions.binding(id).session.resync()` to reopen the event stream and its
+  projections. The conversation view, turn rail and session list refresh in
+  place — **no full page reload**. Only an unavailable open session or a failed
+  `resync` falls back to a full reload (reset still reloads the page).
 
 ## Notes and limits
 
