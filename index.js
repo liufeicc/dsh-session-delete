@@ -254,6 +254,28 @@ class SessionDeleteService {
   }
 
   /**
+   * 调用核心补丁提供的按会话释放入口，把旧 Agent 的 teardown 真正执行掉。
+   *
+   * 旧实现只删 `agents.store` / `sessions.store` 里的条目，Agent 仍被
+   * `AgentLoop` 内部的 teardown 闭包引用，完整 Session 日志也就留在内存里。
+   * 核心补丁不存在时返回 `unavailable`，调用方保留旧逻辑，避免破坏删除/重置本身。
+   *
+   * @param sessionId - 要释放的会话 id。
+   * @returns `{ released, reason? }`。
+   */
+  async releaseLiveAgent(sessionId) {
+    const loop = this.ctx.get('agentLoop');
+    if (loop === undefined || loop === null || typeof loop.releaseAgent !== 'function') {
+      return { released: false, reason: 'unavailable' };
+    }
+    try {
+      return await loop.releaseAgent(sessionId, { requireIdle: false });
+    } catch (error) {
+      return { released: false, reason: messageOf(error) };
+    }
+  }
+
+  /**
    * Drop the derived state that outlives the log: the persisted projection
    * cache entry, the pin membership, the workspace accounting the sidebar
    * lists this Session from, and — for a Session no live Agent can wake — the
@@ -379,6 +401,15 @@ class SessionDeleteService {
     }
     if (agent !== undefined) {
       await settled(typeof agent.whenIdle === 'function' ? agent.whenIdle() : undefined, IDLE_TIMEOUT_MS);
+      /*
+       * 旧 Agent 已经停下，先走核心补丁的真正 teardown：它会关闭写句柄、释放
+       * scope，并把 Agent/Session 从注册表摘掉。这样后面的 2b 即使找不到写句柄
+       * 也没关系；create 新会话时不会撞到旧写句柄，旧日志的内存也能归还。
+       */
+      const released = await this.releaseLiveAgent(sessionId);
+      if (released.released !== true && released.reason !== 'unavailable') {
+        this.ctx.logger?.warn?.('session-delete: 释放旧 Agent 失败 ' + sessionId + ': ' + String(released.reason));
+      }
     }
 
     /*
@@ -569,7 +600,27 @@ class SessionDeleteService {
     if (agent !== undefined) failures.push(...(await this.guard(sessionId, agent)));
 
     const directory = await this.findSessionDir(sessionId);
-    if (directory === undefined) return { deleted: false, reason: 'missing', failures };
+    if (directory === undefined) {
+      if (agent !== undefined) {
+        const released = await this.releaseLiveAgent(sessionId);
+        if (released.released !== true && released.reason !== 'unavailable') {
+          failures.push('release: ' + String(released.reason));
+        }
+      }
+      return { deleted: false, reason: 'missing', failures };
+    }
+
+    /*
+     * 先释放活 Agent，再删日志：teardown 会关闭写句柄并解除 AgentLoop 内部
+     * 对完整 Session 日志的引用；否则即使磁盘日志删了，内存也还占着。
+     * 放在 rm 之前，避免关闭句柄时把缓冲事件又写回已删除目录。
+     */
+    if (agent !== undefined) {
+      const released = await this.releaseLiveAgent(sessionId);
+      if (released.released !== true && released.reason !== 'unavailable') {
+        failures.push('release: ' + String(released.reason));
+      }
+    }
 
     await rm(directory, { recursive: true, force: true });
     failures.push(...(await this.cleanup(sessionId, agent !== undefined)));
